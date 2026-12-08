@@ -259,6 +259,7 @@ async def diagnose_agent_node(state: IncidentState) -> dict[str, Any]:
 
     root_cause = state.get("root_cause") or ""
     hit_cap = False
+    llm_failures = 0
     for step in range(settings.recursion_limit):
         if used >= settings.max_tool_calls:
             log.info("incident %s hit tool call cap %d", incident_id, settings.max_tool_calls)
@@ -266,10 +267,28 @@ async def diagnose_agent_node(state: IncidentState) -> dict[str, Any]:
             break
         try:
             resp = await chat(messages, tools=tools, tool_choice="auto")
+            llm_failures = 0  # 成功即重置连续失败计数
         except LLMError as exc:
-            log.warning("diagnose llm failed: %s", exc)
+            llm_failures += 1
+            log.warning(
+                "incident %s: diagnose llm failed (%d/%d): %s",
+                incident_id,
+                llm_failures,
+                settings.llm_max_consecutive_failures,
+                exc,
+            )
+            # 单次超时不等于模型不可用（实测该网关 chat 需 5~15s，偶发更久）。
+            # 连续失败达到阈值才降级到规则模式，避免一次抖动把排障降成模板拼接。
+            if llm_failures < settings.llm_max_consecutive_failures:
+                await asyncio.sleep(1.5 * llm_failures)
+                continue
             diag = _rule_diagnosis(payload, evidences)
-            return {"evidences": evidences, "tool_calls_used": used, "root_cause": diag["root_cause"], "error": str(exc)}
+            return {
+                "evidences": evidences,
+                "tool_calls_used": used,
+                "root_cause": diag["root_cause"],
+                "error": str(exc),
+            }
 
         if resp.tool_calls:
             messages.append(
@@ -323,7 +342,11 @@ async def diagnose_agent_node(state: IncidentState) -> dict[str, Any]:
             }
         )
         try:
-            resp = await chat(messages, json_mode=True)
+            # 收口调用必须快：此时已经用满工具预算，不能让一次 60s×3 的重试
+            # 把工单拖到 3 分钟以上（实测出现过 94s）。降重试、缩超时。
+            resp = await chat(
+                messages, json_mode=True, max_retries=1, timeout_cap=20.0
+            )
             obj = parse_json_loose(resp.content)
             root_cause = str(obj.get("root_cause") or "").strip()
         except LLMError as exc:
@@ -345,7 +368,11 @@ async def diagnose_agent_node(state: IncidentState) -> dict[str, Any]:
 async def _run_tool_calls(
     tool_calls: list[dict[str, Any]], used: int, incident_id: str
 ) -> list[tuple[dict[str, Any], Any]]:
-    """并发执行只读工具；并发不安全的一律串行。"""
+    """并发执行只读工具；并发不安全的一律串行。
+
+    step_no 用全局计数器 + 单轮内偏移，保证同轮并发调用不会撞同一个
+    step_no（此前全部传 used+1，审计里同轮工具无法按顺序区分）。
+    """
     parsed: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
     for tc in tool_calls:
         fn = tc.get("function") or {}
@@ -356,7 +383,9 @@ async def _run_tool_calls(
             args = {}
         parsed.append((tc, name, args))
 
-    async def run_one(tc: dict[str, Any], name: str, args: dict[str, Any]):
+    async def run_one(
+        tc: dict[str, Any], name: str, args: dict[str, Any], slot: int
+    ):
         spec = REGISTRY.get(name)
         if spec is None:
             from app.mcp_servers.registry import ToolResult
@@ -371,17 +400,29 @@ async def _run_tool_calls(
                 error="tool_not_found",
             )
         res = await invoke_tool(name, args)
-        await record_audit(incident_id, used + 1, res)
+        await record_audit(incident_id, used + slot + 1, res)
         return tc, res
 
-    safe = [(tc, n, a) for tc, n, a in parsed if (REGISTRY.get(n) and REGISTRY.get(n).concurrency_safe)]
-    unsafe = [(tc, n, a) for tc, n, a in parsed if not (REGISTRY.get(n) and REGISTRY.get(n).concurrency_safe)]
+    # 保持声明顺序，逐个分配稳定 slot
+    indexed = [(i, tc, n, a) for i, (tc, n, a) in enumerate(parsed)]
+    safe = [
+        (i, tc, n, a)
+        for i, tc, n, a in indexed
+        if (REGISTRY.get(n) and REGISTRY.get(n).concurrency_safe)
+    ]
+    unsafe = [
+        (i, tc, n, a)
+        for i, tc, n, a in indexed
+        if not (REGISTRY.get(n) and REGISTRY.get(n).concurrency_safe)
+    ]
 
     out: list[tuple[dict[str, Any], Any]] = []
     if safe:
-        out.extend(await asyncio.gather(*(run_one(*s) for s in safe)))
-    for s in unsafe:
-        out.append(await run_one(*s))
+        out.extend(
+            await asyncio.gather(*(run_one(tc, n, a, i) for i, tc, n, a in safe))
+        )
+    for i, tc, n, a in unsafe:  # noqa: B007
+        out.append(await run_one(tc, n, a, i))
     return out
 
 

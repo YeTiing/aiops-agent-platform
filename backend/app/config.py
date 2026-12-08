@@ -62,6 +62,12 @@ class Settings(BaseSettings):
     llm_temperature: float = Field(default=0.1, alias="LLM_TEMPERATURE")
     llm_timeout: float = Field(default=60.0, alias="LLM_TIMEOUT")
     llm_max_tokens: int = Field(default=2000, alias="LLM_MAX_TOKENS")
+    # 连续失败多少次才降级到规则模式。
+    # 自建网关（如 3050）单次 chat 实测 5~15s，偶发更久；一次超时不该
+    # 直接把排障降级成模板拼接，所以给容错次数并做退避重试。
+    llm_max_consecutive_failures: int = Field(
+        default=3, alias="LLM_MAX_CONSECUTIVE_FAILURES"
+    )
     # 自建网关（如 command-code proxy）支持 reasoning_content 分离输出；
     # 置 true 时只取 content，忽略思维链，避免污染 JSON 解析。
     llm_strip_reasoning: bool = Field(default=True, alias="LLM_STRIP_REASONING")

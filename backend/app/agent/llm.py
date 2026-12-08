@@ -49,9 +49,19 @@ async def chat(
     json_mode: bool = False,
     temperature: float | None = None,
     max_retries: int = 2,
+    timeout_cap: float | None = None,
 ) -> LLMResponse:
+    """调用 LLM。
+
+    timeout_cap：单次调用的读超时上限（秒）。用于"必须快返回"的收口调用，
+    避免默认 llm_timeout 把工单拖长。
+    """
     if not llm_available():
         raise LLMError("LLM 未配置（LLM_API_KEY / LLM_BASE_URL 为空）")
+
+    read_timeout = settings.llm_timeout
+    if timeout_cap is not None:
+        read_timeout = min(read_timeout, timeout_cap)
 
     url = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
     headers = {
@@ -74,7 +84,15 @@ async def chat(
     last_exc: Exception | None = None
     for attempt in range(max_retries + 1):
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(settings.llm_timeout)) as client:
+            # 分阶段超时：连接要快失败（网关不通时别等满 60s），
+            # 读超时给足（自建网关实测单次 5~15s，长回答更久）。
+            timeout = httpx.Timeout(
+                connect=min(10.0, read_timeout),
+                read=read_timeout,
+                write=min(10.0, read_timeout),
+                pool=min(10.0, read_timeout),
+            )
+            async with httpx.AsyncClient(timeout=timeout) as client:
                 resp = await client.post(url, json=payload, headers=headers)
             if resp.status_code >= 500 and attempt < max_retries:
                 raise LLMError(f"上游 {resp.status_code}")
@@ -99,7 +117,8 @@ async def chat(
         except (httpx.HTTPError, LLMError, KeyError, ValueError) as exc:
             last_exc = exc
             if attempt < max_retries:
-                await asyncio.sleep(0.8 * (attempt + 1))
+                # 指数退避：网关抖动时别立即重打
+                await asyncio.sleep(1.0 * (2**attempt))
                 continue
     raise LLMError(f"LLM 调用失败: {type(last_exc).__name__}: {last_exc}")
 

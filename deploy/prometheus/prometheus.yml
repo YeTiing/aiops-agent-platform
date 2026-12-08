@@ -1,0 +1,122 @@
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+  external_labels:
+    platform: aiops
+    env: prod
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+      timeout: 10s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # ── 业务层：自研 New API 只读采集器（profile: newapi 时才有） ──
+  - job_name: newapi-exporter
+    scrape_interval: 30s
+    scrape_timeout: 12s
+    static_configs:
+      - targets: ["newapi-exporter:9101"]
+        labels:
+          service: new-api
+          layer: business
+
+  # ── 网关代理层：Nginx 日志已由 nginx-prometheus-exporter / 文本解析落盘，
+  #    这里抓它的 metrics 端点（部署机自行把地址写进 targets/nginx.yml） ──
+  - job_name: nginx-exporter
+    metrics_path: /metrics
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/nginx.yml"]
+        refresh_interval: 60s
+    relabel_configs:
+      - target_label: layer
+        replacement: gateway
+
+  # ── 网络探测层：Blackbox（HTTP/DNS/TCP/TLS） ──
+  - job_name: blackbox-http
+    metrics_path: /probe
+    params:
+      module: [http_2xx_gateway]
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/blackbox_http.yml"]
+        refresh_interval: 60s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox-exporter:9115
+      - target_label: layer
+        replacement: network
+
+  - job_name: blackbox-tls
+    metrics_path: /probe
+    params:
+      module: [tls_cert]
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/blackbox_tls.yml"]
+        refresh_interval: 60s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox-exporter:9115
+      - target_label: layer
+        replacement: network
+
+  - job_name: blackbox-tcp
+    metrics_path: /probe
+    params:
+      module: [tcp_connect]
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/blackbox_tcp.yml"]
+        refresh_interval: 60s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox-exporter:9115
+      - target_label: layer
+        replacement: network
+
+  # ── 主机/容器/依赖层（profile: monitoring 时才有） ──
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
+        labels:
+          layer: infra
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["cadvisor:8080"]
+        labels:
+          layer: infra
+  - job_name: redis
+    metrics_path: /metrics
+    file_sd_configs:
+      - files: ["/etc/prometheus/targets/redis.yml"]
+        refresh_interval: 60s
+    relabel_configs:
+      - target_label: layer
+        replacement: dependency
+
+  # ── 平台自身（AIOps 暴露 /metrics） ──
+  - job_name: aiops-platform
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["backend:8000"]
+        labels:
+          layer: platform

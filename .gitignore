@@ -1,0 +1,48 @@
+# ───────────────── Python ─────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# ───────────────── Node / 前端 ─────────────────
+node_modules/
+frontend/dist/
+frontend/node_modules/
+.vite/
+*.local
+
+# ───────────────── 运行时数据 ─────────────────
+data/
+*.db
+*.sqlite
+*.sqlite3
+logs/
+*.log
+
+# ───────────────── 密钥与本地配置 ─────────────────
+.env
+.env.*
+!.env.example
+deploy/alertmanager/secrets/
+
+# ───────────────── 系统 / 编辑器 ─────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp

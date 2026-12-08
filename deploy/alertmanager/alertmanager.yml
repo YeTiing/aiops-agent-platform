@@ -1,0 +1,74 @@
+global:
+  resolve_timeout: 5m
+
+# 抑制：网关整体 down 时，压掉它下面的子告警，避免一次事故炸出几十条
+inhibit_rules:
+  - source_matchers: ['severity="critical"', 'alertname="NewAPIGatewayDown"']
+    target_matchers: ['layer=~"gateway|business"']
+    equal: []
+
+  - source_matchers: ['alertname="NewAPIExporterDown"']
+    target_matchers: ['layer="business"']
+    equal: []
+
+  - source_matchers: ['severity="critical"']
+    target_matchers: ['severity="warning"']
+    equal: [alertname, instance]
+
+# 注意：Alertmanager 自带分组+抑制，AIOps 侧还有一层 Redis 指纹去重。
+# 两者不要抢同一个窗口：这里 group_interval=5m / repeat_interval=4h，
+# Redis 去重窗口 300s 落在 group_interval 内部，resolved 走独立 key 不会被丢。
+route:
+  receiver: aiops-webhook
+  group_by: [alertname, layer, channel_id]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: ['severity="critical"']
+      receiver: aiops-webhook-critical
+      group_wait: 10s
+      repeat_interval: 2h
+      continue: true
+    - matchers: ['category="observability"']
+      receiver: aiops-webhook-lowprio
+      group_wait: 2m
+      repeat_interval: 12h
+
+receivers:
+  - name: aiops-webhook
+    webhook_configs:
+      - url: http://backend:8000/api/v1/webhook/alertmanager
+        send_resolved: true
+        max_alerts: 20
+        timeout: 10s
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /etc/alertmanager/secrets/aiops_token
+
+  - name: aiops-webhook-critical
+    webhook_configs:
+      - url: http://backend:8000/api/v1/webhook/alertmanager
+        send_resolved: true
+        max_alerts: 20
+        timeout: 10s
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /etc/alertmanager/secrets/aiops_token
+
+  - name: aiops-webhook-lowprio
+    webhook_configs:
+      - url: http://backend:8000/api/v1/webhook/alertmanager
+        send_resolved: true
+        max_alerts: 50
+        timeout: 10s
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /etc/alertmanager/secrets/aiops_token
+
+# 模板：飞书/企微卡片由 AIOps 后端自己发，这里只走原生 webhook，
+# 不要在这里再挂一个 feishu receiver，否则同一告警会收到两份。
+templates: []

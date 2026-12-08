@@ -1,0 +1,71 @@
+modules:
+  # 网关自身探活（含完整 DNS/TCP/TLS/TTFT 分解）
+  http_2xx_gateway:
+    prober: http
+    timeout: 10s
+    http:
+      valid_http_versions: ["HTTP/1.1", "HTTP/2.0"]
+      valid_status_codes: [200]
+      method: GET
+      follow_redirects: true
+      preferred_ip_protocol: ip4
+      ip_protocol_fallback: true
+
+  # 上游模型域名探活：只要求有合法响应码（很多上游 HEAD/GET 会 401/404）
+  http_upstream:
+    prober: http
+    timeout: 10s
+    http:
+      valid_http_versions: ["HTTP/1.1", "HTTP/2.0"]
+      valid_status_codes: [200, 401, 403, 404, 405]
+      method: GET
+      follow_redirects: false
+      preferred_ip_protocol: ip4
+      ip_protocol_fallback: true
+
+  # 流式首字节：metric 里会暴露 probe_http_duration_seconds{phase="processing"}
+  http_stream_ttft:
+    prober: http
+    timeout: 30s
+    http:
+      valid_http_versions: ["HTTP/1.1", "HTTP/2.0"]
+      valid_status_codes: [200]
+      method: POST
+      body: '{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"ping"}]}'
+      headers:
+        Content-Type: application/json
+      preferred_ip_protocol: ip4
+
+  tls_cert:
+    prober: http
+    timeout: 10s
+    http:
+      method: GET
+      valid_http_versions: ["HTTP/1.1", "HTTP/2.0"]
+      preferred_ip_protocol: ip4
+      tls_config:
+        insecure_skip_verify: false
+
+  tcp_connect:
+    prober: tcp
+    timeout: 5s
+    tcp:
+      preferred_ip_protocol: ip4
+      query_response:
+        - expect: "^220 ([^ ]+) ESMTP (.+)$"
+
+  dns_udp:
+    prober: dns
+    timeout: 5s
+    dns:
+      transport_protocol: udp
+      preferred_ip_protocol: ip4
+      query_name: "api.openai.com"
+      query_type: "A"
+      valid_rcodes: [NOERROR]
+
+  icmp:
+    prober: icmp
+    timeout: 5s
+    icmp:
+      preferred_ip_protocol: ip4

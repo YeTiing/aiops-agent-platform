@@ -1,0 +1,261 @@
+name: zephyr-aiops
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+x-healthcheck-pg: &hc-pg
+  test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aiops} -d ${POSTGRES_DB:-aiops}"]
+  interval: 10s
+  timeout: 5s
+  retries: 10
+  start_period: 20s
+
+networks:
+  zephyr-aiops-net:
+    name: zephyr-aiops-net
+    driver: bridge
+
+volumes:
+  pgdata:
+    name: zephyr-aiops-pgdata
+  redisdata:
+    name: zephyr-aiops-redisdata
+  promdata:
+    name: zephyr-aiops-promdata
+  amdata:
+    name: zephyr-aiops-amdata
+  grafanadata:
+    name: zephyr-aiops-grafanadata
+
+services:
+  # ─────────────────────────── 存储 ───────────────────────────
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: zephyr-aiops-postgres
+    restart: unless-stopped
+    networks: [zephyr-aiops-net]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-aiops}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aiops_dev_pw}
+      POSTGRES_DB: ${POSTGRES_DB:-aiops}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    ports:
+      - "${POSTGRES_PORT:-15432}:5432"
+    healthcheck: *hc-pg
+    logging: *default-logging
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: zephyr-aiops-redis
+    restart: unless-stopped
+    networks: [zephyr-aiops-net]
+    command: >
+      redis-server --appendonly yes --maxmemory 256mb
+      --maxmemory-policy allkeys-lru --save ""
+    ports:
+      - "${REDIS_PORT:-16379}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    logging: *default-logging
+
+  # ─────────────────────── 监控告警层 ───────────────────────
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: zephyr-aiops-prometheus
+    restart: unless-stopped
+    networks: [zephyr-aiops-net]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROM_RETENTION:-15d}
+      - --web.enable-lifecycle
+      - --web.enable-admin-api
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ./deploy/prometheus/targets:/etc/prometheus/targets:ro
+      - promdata:/prometheus
+    ports:
+      - "${PROMETHEUS_PORT:-19090}:9090"
+    depends_on:
+      alertmanager:
+        condition: service_started
+    logging: *default-logging
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: zephyr-aiops-alertmanager
+    restart: unless-stopped
+    networks: [zephyr-aiops-net]
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --web.external-url=http://localhost:${ALERTMANAGER_PORT:-19093}
+    volumes:
+      - ./deploy/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./deploy/alertmanager/secrets:/etc/alertmanager/secrets:ro
+      - amdata:/alertmanager
+    ports:
+      - "${ALERTMANAGER_PORT:-19093}:9093"
+    logging: *default-logging
+
+  blackbox-exporter:
+    image: prom/blackbox-exporter:v0.25.0
+    container_name: zephyr-aiops-blackbox
+    restart: unless-stopped
+    networks: [zephyr-aiops-net]
+    command:
+      - --config.file=/etc/blackbox_exporter/blackbox.yml
+    volumes:
+      - ./deploy/blackbox/blackbox.yml:/etc/blackbox_exporter/blackbox.yml:ro
+    ports:
+      - "${BLACKBOX_PORT:-19115}:9115"
+    cap_add:
+      - NET_RAW
+    logging: *default-logging
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: zephyr-aiops-grafana
+    restart: unless-stopped
+    networks: [zephyr-aiops-net]
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/aiops-overview.json
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    ports:
+      - "${GRAFANA_PORT:-13000}:3000"
+    depends_on:
+      - prometheus
+    logging: *default-logging
+
+  # ─────────────── 主机/容器采集（可选 profile） ───────────────
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    container_name: zephyr-aiops-node-exporter
+    restart: unless-stopped
+    networks: [zephyr-aiops-net]
+    profiles: ["monitoring"]
+    command:
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --path.rootfs=/host/root
+      - --collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/root:ro,rslave
+    ports:
+      - "${NODE_EXPORTER_PORT:-19100}:9100"
+    pid: host
+    logging: *default-logging
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    container_name: zephyr-aiops-cadvisor
+    restart: unless-stopped
+    networks: [zephyr-aiops-net]
+    profiles: ["monitoring"]
+    privileged: true
+    devices:
+      - /dev/kmsg:/dev/kmsg
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+    ports:
+      - "${CADVISOR_PORT:-18081}:8080"
+    logging: *default-logging
+
+  # ─────────── New API 只读业务指标采集（可选 profile） ───────────
+  newapi-exporter:
+    build:
+      context: ./exporters/newapi_exporter
+    image: zephyr-aiops/newapi-exporter:latest
+    container_name: zephyr-aiops-newapi-exporter
+    restart: unless-stopped
+    networks: [zephyr-aiops-net]
+    profiles: ["newapi"]
+    environment:
+      NEWAPI_DB_URL: ${NEWAPI_DB_URL:-}
+      NEWAPI_API_BASE: ${NEWAPI_API_BASE:-}
+      NEWAPI_ADMIN_TOKEN: ${NEWAPI_ADMIN_TOKEN:-}
+      NEWAPI_SCRAPE_BUDGET_SECONDS: ${NEWAPI_SCRAPE_BUDGET_SECONDS:-8}
+      NEWAPI_STREAM_SLOW_MS: ${NEWAPI_STREAM_SLOW_MS:-20000}
+      NEWAPI_STREAM_MIN_TOKENS: ${NEWAPI_STREAM_MIN_TOKENS:-50}
+      NEWAPI_STREAM_MIN_SAMPLES: ${NEWAPI_STREAM_MIN_SAMPLES:-20}
+      EXPORTER_PORT: "9101"
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "${NEWAPI_EXPORTER_PORT:-19101}:9101"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    logging: *default-logging
+
+  # ───────────────────────── AIOps 平台 ─────────────────────────
+  backend:
+    build:
+      context: ./backend
+    image: zephyr-aiops/backend:latest
+    container_name: zephyr-aiops-backend
+    restart: unless-stopped
+    networks: [zephyr-aiops-net]
+    env_file:
+      - .env
+    environment:
+      AIOPS_ENV: prod
+      POSTGRES_DSN: postgresql+asyncpg://${POSTGRES_USER:-aiops}:${POSTGRES_PASSWORD:-aiops_dev_pw}@zephyr-aiops-postgres:5432/${POSTGRES_DB:-aiops}
+      REDIS_URL: redis://zephyr-aiops-redis:6379/0
+      PROMETHEUS_URL: http://zephyr-aiops-prometheus:9090
+      GRAFANA_URL: http://zephyr-aiops-grafana:3000
+    ports:
+      - "${BACKEND_PORT:-18000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./knowledge:/app/knowledge:ro
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    logging: *default-logging
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_BASE: ${VITE_API_BASE:-/api}
+    image: zephyr-aiops/frontend:latest
+    container_name: zephyr-aiops-frontend
+    restart: unless-stopped
+    networks: [zephyr-aiops-net]
+    ports:
+      - "${FRONTEND_PORT:-18080}:80"
+    depends_on:
+      - backend
+    logging: *default-logging

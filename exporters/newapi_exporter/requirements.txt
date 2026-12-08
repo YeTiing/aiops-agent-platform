@@ -1,0 +1,6 @@
+aiohttp==3.10.10
+prometheus-client==0.21.0
+SQLAlchemy[asyncio]==2.0.36
+asyncpg==0.30.0
+aiomysql==0.2.0
+PyMySQL==1.1.1

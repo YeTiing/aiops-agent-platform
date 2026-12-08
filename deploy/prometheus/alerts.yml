@@ -1,0 +1,318 @@
+groups:
+  # ══════════════════ 业务层：New API ══════════════════
+  - name: newapi-business
+    interval: 15s
+    rules:
+      - alert: NewAPIChannelAutoDisabled
+        expr: |
+          max by (channel_id, channel_name, model) (newapi_channel_status_5m_max) == 3
+        for: 1m
+        labels:
+          severity: critical
+          layer: business
+          category: channel
+        annotations:
+          summary: "渠道 {{ $labels.channel_id }} ({{ $labels.channel_name }}) 被自动禁用"
+          description: "渠道状态在最近 5 分钟内出现 3=自动禁用。New API 后台自动测试会尝试改回 1，需确认是否真故障。"
+          runbook: "newapi_sop/channel_auto_disabled.md"
+
+      - alert: NewAPIStreamTimeoutSpike
+        expr: |
+          (
+            max by (channel_id) (newapi_stream_abnormal_rate) > 0.15
+            and
+            max by (channel_id) (newapi_stream_samples) >= 20
+          )
+        for: 3m
+        labels:
+          severity: critical
+          layer: business
+          category: stream
+        annotations:
+          summary: "渠道 {{ $labels.channel_id }} 流式异常率 {{ $value | humanizePercentage }}"
+          description: "长耗时(>20s)但输出 Token <50 的请求占比超过 15%，典型的上游流式中断/半截响应。"
+          runbook: "newapi_sop/stream_interrupted.md"
+
+      - alert: NewAPIChannelHighLatency
+        expr: |
+          max by (channel_id, channel_name) (newapi_channel_latency_p95) > 15
+        for: 3m
+        labels:
+          severity: warning
+          layer: business
+          category: latency
+        annotations:
+          summary: "渠道 {{ $labels.channel_id }} P95 耗时 {{ $value }}s"
+          description: "主力渠道 P95 超过 15s，通常是跨境链路抖动或上游限速。"
+          runbook: "newapi_sop/high_latency.md"
+
+      - alert: NewAPIChannelUnhealthyRatio
+        expr: |
+          (
+            max by () (newapi_channel_status{status="1"})
+            /
+            clamp_min(max by () (newapi_channel_total), 1)
+          ) < 0.5
+        for: 5m
+        labels:
+          severity: warning
+          layer: business
+          category: capacity
+        annotations:
+          summary: "可用渠道占比低于 50%"
+          description: "健康渠道过少，此时禁止任何 L1 摘除动作，必须人工介入。"
+          runbook: "newapi_sop/channel_auto_disabled.md"
+
+      - alert: NewAPITokenAnomaly
+        expr: |
+          (
+            sum by (model) (newapi_tokens_rate)
+            >
+            3 * (
+              sum by (model) (newapi_tokens_rate offset 1h)
+              or
+              sum by (model) (newapi_tokens_rate)
+            )
+          )
+          unless on (model)
+          (time() - process_start_time_seconds{job="newapi-exporter"} < 1800)
+        for: 5m
+        labels:
+          severity: warning
+          layer: business
+          category: cost
+        annotations:
+          summary: "模型 {{ $labels.model }} Token 速率超基线 3 倍"
+          description: "5 分钟 Token 速率突增，可能是异常调用、key 泄露或刷量。"
+          runbook: "newapi_sop/token_anomaly.md"
+
+      - alert: NewAPIExporterDown
+        expr: up{job="newapi-exporter"} == 0
+        for: 3m
+        labels:
+          severity: warning
+          layer: business
+          category: observability
+        annotations:
+          summary: "newapi-exporter 抓取失败"
+          description: "业务指标不可信，请勿基于旧指标做自愈决策（策略层会自动降级为只读）。"
+
+  # ══════════════════ 网关代理层：Nginx ══════════════════
+  - name: gateway-nginx
+    interval: 15s
+    rules:
+      - alert: NewAPIGateway5xxSpike
+        expr: |
+          (
+            sum(rate(nginx_http_requests_total{status=~"50[24]"}[5m]))
+            /
+            clamp_min(sum(rate(nginx_http_requests_total[5m])), 0.001)
+          ) > 0.05
+        for: 3m
+        labels:
+          severity: critical
+          layer: gateway
+          category: proxy
+        annotations:
+          summary: "网关 502/504 占比 {{ $value | humanizePercentage }}"
+          description: "网关侧上游不可达或超时，先区分是上游挂了还是 Nginx 自身队列打满。"
+          runbook: "newapi_sop/gateway_502_504.md"
+
+      - alert: NewAPIGateway499Spike
+        expr: |
+          (
+            sum(rate(nginx_http_requests_total{status="499"}[5m]))
+            /
+            clamp_min(sum(rate(nginx_http_requests_total[5m])), 0.001)
+          ) > 0.10
+        for: 3m
+        labels:
+          severity: warning
+          layer: gateway
+          category: proxy
+        annotations:
+          summary: "客户端主动断连(499)占比 {{ $value | humanizePercentage }}"
+          description: "多为客户端等不到响应主动断开，常见于流式响应首字节过慢。"
+          runbook: "newapi_sop/stream_interrupted.md"
+
+      - alert: NewAPIUpstreamSlow
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(nginx_upstream_response_time_bucket[5m]))) > 30
+        for: 5m
+        labels:
+          severity: warning
+          layer: gateway
+          category: latency
+        annotations:
+          summary: "上游响应 P95 超过 30s"
+          description: "Nginx 视角上游慢，与业务层 P95 交叉验证可判断是网络还是上游模型侧。"
+
+  # ══════════════════ 网络探测层：Blackbox ══════════════════
+  - name: network-probe
+    interval: 30s
+    rules:
+      - alert: NewAPIGatewayDown
+        expr: probe_success{job="blackbox-http"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          layer: network
+          category: availability
+        annotations:
+          summary: "探活失败：{{ $labels.instance }}"
+          description: "网关 /api/status 或上游域名不可达，属于致命级别。"
+          runbook: "linux_network/dns_tcp_tls.md"
+
+      - alert: NewAPIUpstreamTLSExpiringSoon
+        expr: (probe_ssl_earliest_cert_expiry - time()) / 86400 < 14
+        for: 1h
+        labels:
+          severity: warning
+          layer: network
+          category: certificate
+        annotations:
+          summary: "证书 {{ $labels.instance }} 剩余 {{ $value | printf \"%.1f\" }} 天"
+          description: "证书即将过期，需要安排续签。"
+
+      - alert: NewAPIUpstreamDNSSlow
+        expr: probe_dns_lookup_time_seconds > 1
+        for: 5m
+        labels:
+          severity: warning
+          layer: network
+          category: dns
+        annotations:
+          summary: "DNS 解析耗时 {{ $value }}s"
+          description: "解析慢会放大首字节时间，检查 resolv.conf 与上游 DNS。"
+
+      - alert: NewAPIUpstreamTCPFail
+        expr: probe_success{job="blackbox-tcp"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          layer: network
+          category: availability
+        annotations:
+          summary: "TCP 连接失败：{{ $labels.instance }}"
+          description: "端口不通，先排除安全组/防火墙/对端进程。"
+
+  # ══════════════════ 主机 / 容器 / 依赖层 ══════════════════
+  - name: host-resource
+    interval: 15s
+    rules:
+      - alert: HostDiskCritical
+        expr: |
+          (
+            1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs"}
+              / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs"}
+          ) > 0.85
+        for: 5m
+        labels:
+          severity: critical
+          layer: infra
+          category: disk
+        annotations:
+          summary: "磁盘 {{ $labels.mountpoint }} 使用率 {{ $value | humanizePercentage }}"
+          description: "日志打满是最常见的线上事故来源；L1 允许清理 >30 天非核心归档日志（走隔离区）。"
+          runbook: "linux_network/disk_full.md"
+
+      - alert: HostMemoryCritical
+        expr: |
+          (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 0.85
+        for: 5m
+        labels:
+          severity: critical
+          layer: infra
+          category: memory
+        annotations:
+          summary: "内存使用率 {{ $value | humanizePercentage }}"
+          runbook: "linux_network/memory_oom.md"
+
+      - alert: HostFileDescriptorExhausted
+        expr: |
+          node_filefd_allocated / node_filefd_maximum > 0.85
+        for: 5m
+        labels:
+          severity: warning
+          layer: infra
+          category: fd
+        annotations:
+          summary: "句柄使用率 {{ $value | humanizePercentage }}"
+          description: "句柄耗尽表现为 accept 失败与随机 502，检查 ulimit -n。"
+          runbook: "linux_network/ulimit_timewait.md"
+
+      - alert: ContainerOOMKilled
+        expr: increase(container_oom_events_total[10m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          layer: infra
+          category: container
+        annotations:
+          summary: "容器 {{ $labels.name }} 发生 OOM"
+          description: "OOMKilled 后容器会重启，短窗口内表现为 502；需要看 limit 是否合理。"
+
+      - alert: ContainerRestartLoop
+        expr: |
+          increase(container_start_time_seconds{name!=""}[15m]) > 2
+        for: 5m
+        labels:
+          severity: critical
+          layer: infra
+          category: container
+        annotations:
+          summary: "容器 {{ $labels.name }} 15 分钟内重启超 2 次"
+
+      - alert: RedisLatencyHigh
+        expr: redis_commands_duration_seconds_total{cmd="get"} > 0
+        for: 5m
+        labels:
+          severity: warning
+          layer: dependency
+          category: redis
+        annotations:
+          summary: "Redis get 延迟异常"
+          description: "占位规则：接入 redis_exporter 后按实际指标名调整（见 deploy/prometheus/targets/redis.yml）。"
+
+  # ══════════════════ 平台自监控 ══════════════════
+  - name: aiops-self
+    interval: 15s
+    rules:
+      - alert: AIOpsIncidentBacklog
+        expr: aiops_incidents_pending_approval > 5
+        for: 15m
+        labels:
+          severity: warning
+          layer: platform
+          category: self
+        annotations:
+          summary: "待审批工单积压 {{ $value }} 条"
+          description: "审批链路可能不通（飞书回调失败 / 前端没人看）。"
+
+      - alert: AIOpsRemediationFailureRate
+        expr: |
+          (
+            sum(rate(aiops_remediation_total{result="rollback"}[30m]))
+            /
+            clamp_min(sum(rate(aiops_remediation_total[30m])), 0.001)
+          ) > 0.5
+        for: 30m
+        labels:
+          severity: warning
+          layer: platform
+          category: self
+        annotations:
+          summary: "自愈回滚率超过 50%"
+          description: "策略可能过激或判断依据失真，建议切 AIOPS_EXECUTE_MODE=plan 观察。"
+
+      - alert: AIOpsToolLatencyHigh
+        expr: |
+          histogram_quantile(0.95, sum by (tool) (rate(aiops_tool_duration_seconds_bucket[5m]))) > 10
+        for: 10m
+        labels:
+          severity: warning
+          layer: platform
+          category: self
+        annotations:
+          summary: "工具 {{ $labels.tool }} P95 超过 10s"
+          description: "工具超时会直接截断证据链，检查对端连通性。"

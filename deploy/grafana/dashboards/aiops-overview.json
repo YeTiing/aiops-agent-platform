@@ -1,0 +1,148 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": "Prometheus",
+      "type": "row",
+      "title": "① 业务层 · New API",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }
+    },
+    {
+      "datasource": "Prometheus",
+      "type": "stat",
+      "title": "健康渠道数 / 总渠道数",
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
+      "targets": [
+        { "expr": "max(newapi_channel_status{status=\"1\"})", "legendFormat": "健康" },
+        { "expr": "max(newapi_channel_total)", "legendFormat": "总数" }
+      ],
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "orientation": "vertical" },
+      "fieldConfig": { "defaults": { "thresholds": { "mode": "absolute", "steps": [
+        { "color": "red", "value": null }, { "color": "green", "value": 1 } ] } }, "overrides": [] }
+    },
+    {
+      "datasource": "Prometheus",
+      "type": "timeseries",
+      "title": "渠道状态（3=自动禁用 高亮）",
+      "gridPos": { "h": 8, "w": 10, "x": 4, "y": 1 },
+      "targets": [
+        { "expr": "newapi_channel_status_5m_max", "legendFormat": "{{channel_name}} (id={{channel_id}})" }
+      ],
+      "fieldConfig": { "defaults": { "min": 0, "max": 3, "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 10, "showPoints": "never" } }, "overrides": [] }
+    },
+    {
+      "datasource": "Prometheus",
+      "type": "timeseries",
+      "title": "渠道 P95 耗时 (s)",
+      "gridPos": { "h": 8, "w": 10, "x": 14, "y": 1 },
+      "targets": [
+        { "expr": "newapi_channel_latency_p95", "legendFormat": "{{channel_name}}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s", "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 8 } }, "overrides": [] }
+    },
+    {
+      "datasource": "Prometheus",
+      "type": "timeseries",
+      "title": "流式异常率（阈值 15%）",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 9 },
+      "targets": [
+        { "expr": "newapi_stream_abnormal_rate", "legendFormat": "{{channel_id}}" },
+        { "expr": "0.15", "legendFormat": "阈值" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "percentunit", "max": 1, "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 12 } }, "overrides": [] }
+    },
+    {
+      "datasource": "Prometheus",
+      "type": "timeseries",
+      "title": "Token 速率 vs 1h 前基线",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 9 },
+      "targets": [
+        { "expr": "sum by (model) (newapi_tokens_rate)", "legendFormat": "now {{model}}" },
+        { "expr": "sum by (model) (newapi_tokens_rate offset 1h)", "legendFormat": "1h前 {{model}}" }
+      ]
+    },
+    {
+      "datasource": "Prometheus",
+      "type": "row",
+      "title": "② 网关 / 网络",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 16 }
+    },
+    {
+      "datasource": "Prometheus",
+      "type": "timeseries",
+      "title": "Nginx 状态码分布",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 17 },
+      "targets": [
+        { "expr": "sum by (status) (rate(nginx_http_requests_total[5m]))", "legendFormat": "{{status}}" }
+      ]
+    },
+    {
+      "datasource": "Prometheus",
+      "type": "timeseries",
+      "title": "Blackbox 探活 / TLS 剩余天数",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 17 },
+      "targets": [
+        { "expr": "probe_success", "legendFormat": "{{instance}} up" },
+        { "expr": "(probe_ssl_earliest_cert_expiry - time())/86400", "legendFormat": "{{instance}} 证书天数" }
+      ]
+    },
+    {
+      "datasource": "Prometheus",
+      "type": "row",
+      "title": "③ 平台自身 · 排障与自愈",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 24 }
+    },
+    {
+      "datasource": "Prometheus",
+      "type": "timeseries",
+      "title": "自愈结果分布（success / rollback / rejected）",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 25 },
+      "targets": [
+        { "expr": "sum by (result) (rate(aiops_remediation_total[15m]))", "legendFormat": "{{result}}" }
+      ],
+      "fieldConfig": { "defaults": { "custom": { "drawStyle": "bars", "fillOpacity": 40, "stacking": { "mode": "normal" } } }, "overrides": [] }
+    },
+    {
+      "datasource": "Prometheus",
+      "type": "timeseries",
+      "title": "MTTR（工单处理耗时 P50/P90，秒）",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 25 },
+      "targets": [
+        { "expr": "histogram_quantile(0.5, sum by (le) (rate(aiops_incident_duration_seconds_bucket[1h])))", "legendFormat": "P50" },
+        { "expr": "histogram_quantile(0.9, sum by (le) (rate(aiops_incident_duration_seconds_bucket[1h])))", "legendFormat": "P90" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] }
+    },
+    {
+      "datasource": "Prometheus",
+      "type": "timeseries",
+      "title": "工具调用 P95 延迟（按工具）",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 32 },
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum by (tool, le) (rate(aiops_tool_duration_seconds_bucket[5m])))", "legendFormat": "{{tool}}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] }
+    },
+    {
+      "datasource": "AIOps-Postgres",
+      "type": "table",
+      "title": "最近工单",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 32 },
+      "targets": [
+        { "rawSql": "SELECT id, title, severity, status, risk_level, duration_sec, tool_calls, actions FROM v_incident_overview ORDER BY created_at DESC LIMIT 20", "format": "table" }
+      ]
+    }
+  ],
+  "schemaVersion": 39,
+  "tags": ["aiops"],
+  "templating": { "list": [] },
+  "time": { "from": "now-6h", "to": "now" },
+  "timezone": "browser",
+  "title": "AIOps Overview",
+  "uid": "aiops-overview",
+  "version": 1
+}

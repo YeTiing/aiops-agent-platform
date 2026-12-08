@@ -1,0 +1,6 @@
+# 网关自身探活（把 URL 换成真实网关地址）
+- targets:
+    - https://your-newapi.example.com/api/status
+  labels:
+    instance: newapi-gateway
+    service: new-api

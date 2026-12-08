@@ -1,0 +1,3 @@
+# Nginx 指标端点（nginx-prometheus-exporter，或用 nginx-log-exporter）
+# 没有就先留空列表：Prometheus 对空 file_sd 文件是允许的（不会报错）。
+[]

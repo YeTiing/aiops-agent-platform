@@ -1,0 +1,6 @@
+# 证书到期探测（HTTPS 目标，走 tls_cert 模块）
+- targets:
+    - https://your-newapi.example.com/api/status
+    - https://api.openai.com
+  labels:
+    service: tls

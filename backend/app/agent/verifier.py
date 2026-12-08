@@ -204,7 +204,18 @@ async def rollback_action(
         if not channel_id:
             return {"ok": False, "error": "快照缺少 channel_id，无法回滚"}
         weight = snap.get("weight")
-        # 回滚时强制允许执行：settings.execution_allowed 为 False 时也要能还原
+        # 关键：如果执行前没拿到快照（如业务库不可达），我们并不知道原始
+        # status/weight 是什么。此时把渠道强制置 1 可能是错的（原本就是人工禁用的
+        # 渠道会被误启用）。宁可报错让人处理，也不能假装回滚成功。
+        if snap.get("status") is None:
+            return {
+                "ok": False,
+                "error": (
+                    "缺少执行前快照（原始 status 未知），拒绝盲目恢复为启用。"
+                    "请人工确认该渠道应处的状态。"
+                ),
+                "channel_id": channel_id,
+            }
         res = await invoke_tool(
             "newapi_restore_channel",
             {"channel_id": channel_id, **({"weight": weight} if weight is not None else {})},

@@ -316,6 +316,13 @@ async def test_l2_approve_executes_and_verifies(clean_db, graph_ready, monkeypat
     assert restore_spec is not None
     monkeypatch.setattr(restore_spec, "func", fake_restore)
 
+    # 快照也必须走假实现：plan 阶段调的是注册表里的 func，
+    # 只 patch 模块属性不会生效 —— 那样 plan 拿到失败快照、没有 status，
+    # 回滚会被安全保护拒绝（"原始状态未知"）。
+    snap_spec = REGISTRY.get("newapi_get_channel_snapshot")
+    assert snap_spec is not None
+    monkeypatch.setattr(snap_spec, "func", fake_snapshot)
+
     incident_id = "test_l2_approve"
     payload = _alert()
     await _make_incident(incident_id, payload, "批准执行验证")

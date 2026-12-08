@@ -872,6 +872,8 @@ async def report_node(state: IncidentState) -> dict[str, Any]:
     if verify.get("rolled_back"):
         final_status = "rolled_back"
     elif verify and verify.get("executed") and verify.get("passed") is False:
+        # 复检失败且回滚也失败：不能标 rolled_back（那会骗人），
+        # 标 failed 提醒必须人工介入。
         final_status = "failed"
     elif approval == "rejected":
         final_status = "rejected"

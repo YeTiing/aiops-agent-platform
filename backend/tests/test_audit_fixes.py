@@ -301,3 +301,71 @@ async def test_purge_archive_logs_snapshot_captured(clean_db, monkeypatch, tmp_p
     payload = snap.get("payload", snap)
     assert payload.get("quarantine_dir"), f"quarantine_dir 未回写快照: {snap}"
     assert os.path.isdir(payload["quarantine_dir"])
+
+
+# ══════════════════ 无快照时拒绝盲回滚 ══════════════════
+async def test_rollback_refuses_without_original_status(monkeypatch) -> None:
+    """没有执行前快照时必须拒绝回滚，而不是把渠道盲置为启用。
+
+    场景：业务库不可达 → snapshot_tool 返回 ok=False → plan 里没有 snapshot。
+    此时若强行"回滚"到 status=1，会把一个**本来就是人工禁用**的渠道
+    误启用，属于改变生产状态的高危误操作。
+    """
+    from app.agent import verifier as verifier_mod
+
+    called: list[str] = []
+
+    async def fake_invoke(name, args=None, **kw):
+        called.append(name)
+        from app.mcp_servers.registry import ToolResult
+
+        return ToolResult(
+            tool_name=name,
+            risk_level="L2",
+            ok=True,
+            data={"applied": True},
+            summary="restored",
+            duration_ms=1,
+        )
+
+    monkeypatch.setattr(verifier_mod, "invoke_tool", fake_invoke)
+
+    res = await verifier_mod.rollback_action(
+        "newapi_disable_channel",
+        {"channel_id": 7},
+        {"mode": "state", "payload": {"channel_id": 7}},  # 缺 status
+    )
+    assert res["ok"] is False
+    assert "缺少执行前快照" in res["error"]
+    assert not called, "无快照时不应真的去调恢复接口"
+
+
+async def test_rollback_proceeds_with_snapshot(monkeypatch) -> None:
+    """有完整快照时正常回滚。"""
+    from app.agent import verifier as verifier_mod
+
+    called: list[tuple[str, dict]] = []
+
+    async def fake_invoke(name, args=None, **kw):
+        called.append((name, args or {}))
+        from app.mcp_servers.registry import ToolResult
+
+        return ToolResult(
+            tool_name=name,
+            risk_level="L2",
+            ok=True,
+            data={"applied": True},
+            summary="restored",
+            duration_ms=1,
+        )
+
+    monkeypatch.setattr(verifier_mod, "invoke_tool", fake_invoke)
+
+    res = await verifier_mod.rollback_action(
+        "newapi_disable_channel",
+        {"channel_id": 7},
+        {"mode": "state", "payload": {"channel_id": 7, "status": 3, "weight": 10}},
+    )
+    assert res["ok"] is True
+    assert called and called[0][0] == "newapi_restore_channel"
+    assert called[0][1].get("weight") == 10

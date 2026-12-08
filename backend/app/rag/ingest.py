@@ -151,10 +151,23 @@ def _derive_title(raw: str, rel: str) -> str:
 async def ingest_directory(
     root: str | None = None, *, force: bool = False
 ) -> IngestStats:
-    root = root or settings.knowledge_dir
+    root = root or settings.knowledge_path
     stats = IngestStats(errors=[])
     files = iter_files(root)
     stats.scanned = len(files)
+
+    # 目录不存在时**不能静默返回 0**：那会表现为"检索总是无命中"，
+    # 排查时极易误解为语料/算法问题。这里显式暴露。
+    if not os.path.isdir(root):
+        msg = f"知识库目录不存在: {root}（检查 KNOWLEDGE_DIR 配置与启动目录）"
+        log.error(msg)
+        stats.failed += 1
+        stats.errors.append(msg)  # type: ignore[union-attr]
+        return stats
+    if stats.scanned == 0:
+        msg = f"知识库目录 {root} 下没有 .md/.txt 文档"
+        log.warning(msg)
+        stats.errors.append(msg)  # type: ignore[union-attr]
 
     for path in files:
         try:

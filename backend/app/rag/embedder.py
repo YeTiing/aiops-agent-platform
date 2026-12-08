@@ -81,17 +81,19 @@ async def embed_texts(texts: list[str]) -> list[list[float]]:
 
     if missing and settings.embedding_base_url and settings.embedding_api_key:
         try:
-            vecs = await _remote_embed([texts[i] for i in missing])
+            vecs = await _remote_embed_batched([texts[i] for i in missing])
             for pos, idx in enumerate(missing):
                 results[idx] = vecs[pos]
                 _cache_put(texts[idx], vecs[pos])
         except Exception as exc:  # noqa: BLE001
             log.warning("remote embedding failed (%s), falling back to local hash", exc)
+            _mark_degraded(str(exc))
             for idx in missing:
                 if results[idx] is None:
                     results[idx] = hash_embed(texts[idx])
                     _cache_put(texts[idx], results[idx])  # type: ignore[arg-type]
     elif missing:
+        _mark_degraded("EMBEDDING_BASE_URL / EMBEDDING_API_KEY 未配置")
         for idx in missing:
             if results[idx] is None:
                 results[idx] = hash_embed(texts[idx])
@@ -100,23 +102,71 @@ async def embed_texts(texts: list[str]) -> list[list[float]]:
     return [r if r is not None else hash_embed(t) for r, t in zip(results, texts, strict=True)]
 
 
-async def embed_query(text: str) -> list[float]:
-    return (await embed_texts([text]))[0]
+# 降级状态：一旦发生就记住原因，供 /healthz 与启动日志显式暴露
+# （ki-rag 的经验：降级必须可见，否则"检索不好用"会被误判成语料问题）
+_degraded_reason: str | None = None
+_degraded_once = False
+
+
+def _mark_degraded(reason: str) -> None:
+    global _degraded_reason, _degraded_once
+    _degraded_reason = reason[:300]
+    if not _degraded_once:
+        _degraded_once = True
+        log.error("EMBEDDING 降级为本地哈希向量：%s", _degraded_reason)
+
+
+def embedding_status() -> dict[str, object]:
+    """给 /healthz 用：显式告诉运维当前向量是不是真的语义向量。"""
+    if settings.embedding_base_url and settings.embedding_api_key and _degraded_reason is None:
+        mode = "remote"
+    elif _degraded_reason is not None:
+        mode = "hash-degraded"
+    else:
+        mode = "hash-degraded"
+    return {
+        "mode": mode,
+        "model": settings.embedding_model if mode == "remote" else "local-hash-bigram",
+        "dim": settings.embedding_dim,
+        "reason": _degraded_reason,
+        "semantic": mode == "remote",
+    }
+
+
+async def _remote_embed_batched(texts: list[str]) -> list[list[float]]:
+    """按 EMBEDDING_BATCH 分片。阿里云百炼单次上限 10 条，超了直接 400。"""
+    batch = max(1, settings.embedding_batch)
+    out: list[list[float]] = []
+    for i in range(0, len(texts), batch):
+        chunk = texts[i : i + batch]
+        out.extend(await _remote_embed(chunk))
+    return out
 
 
 async def _remote_embed(texts: list[str]) -> list[list[float]]:
     url = f"{settings.embedding_base_url.rstrip('/')}/embeddings"
     headers = {"Authorization": f"Bearer {settings.embedding_api_key}"}
     payload: dict[str, Any] = {"model": settings.embedding_model, "input": texts}
-    async with httpx.AsyncClient(timeout=httpx.Timeout(30)) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(settings.embedding_timeout)) as client:
         resp = await client.post(url, json=payload, headers=headers)
-        resp.raise_for_status()
+        if resp.status_code != 200:
+            raise RuntimeError(f"embedding HTTP {resp.status_code}: {resp.text[:200]}")
         data = resp.json()
     items = sorted(data.get("data", []), key=lambda x: x.get("index", 0))
     vecs = [list(map(float, it["embedding"])) for it in items]
     if len(vecs) != len(texts):
         raise ValueError(f"embedding 数量不匹配: {len(vecs)} != {len(texts)}")
+    dim = len(vecs[0]) if vecs else 0
+    if dim != settings.embedding_dim:
+        raise ValueError(
+            f"embedding 维度不匹配: 模型返回 {dim}，配置 EMBEDDING_DIM={settings.embedding_dim}。"
+            f"改维度必须重建 rag_chunks 表与向量索引。"
+        )
     return vecs
+
+
+async def embed_query(text: str) -> list[float]:
+    return (await embed_texts([text]))[0]
 
 
 # ══════════════════ Rerank ══════════════════

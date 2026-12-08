@@ -45,6 +45,7 @@ class Hit:
     vec_rank: int | None = None
     rrf_score: float = 0.0
     rerank_score: float = 0.0
+    cosine: float = 0.0
     score: float = 0.0
     rejected: bool = False
 
@@ -69,6 +70,7 @@ class Hit:
             "vec_rank": self.vec_rank,
             "rrf_score": round(self.rrf_score, 6),
             "rerank_score": round(self.rerank_score, 4),
+            "cosine": round(self.cosine, 4),
             "score": round(self.score, 4),
             "rejected": self.rejected,
         }
@@ -209,6 +211,7 @@ async def retrieve(
 
     lex_rank = {cid: i for i, (cid, _) in enumerate(lexical, start=1)}
     vec_rank = {cid: i for i, (cid, _) in enumerate(vector, start=1)}
+    cos_map = dict(vector)  # 原始余弦分，用于语义强命中判定
 
     # 取融合后的前 pool 条做 rerank（控制成本）
     ordered = sorted(fused.items(), key=lambda x: x[1], reverse=True)[:pool]
@@ -228,6 +231,7 @@ async def retrieve(
         h.bm25_rank = lex_rank.get(h.chunk_id)
         h.vec_rank = vec_rank.get(h.chunk_id)
         h.rrf_score = fused.get(h.chunk_id, 0.0)
+        h.cosine = round(float(cos_map.get(h.chunk_id, 0.0)), 4)
         # 最终分：rerank 为主（0.75），RRF 兜底（0.25，归一化到 0..1）
         max_rrf = max(fused.values()) or 1.0
         h.score = round(score * 0.75 + (h.rrf_score / max_rrf) * 0.25, 4)
@@ -236,16 +240,35 @@ async def retrieve(
     if not out:
         return []
 
-    # 拒答判定：最高分过低 且 全文无命中
+    # 拒答判定（ANALYSIS B5 的修正版）
+    #
+    # 原设计：rerank < 阈值 且 全文无命中 → 拒答。
+    # 问题：接了**真语义向量**后，"服务器空间不足写不进东西" 能用余弦命中磁盘 SOP，
+    # 但远程 rerank 分数普遍偏低（0.12~0.19），于是强相关文档反被判成拒答。
+    # 语义命中是有效证据，不能因为 rerank 保守就否决。
+    #
+    # 新判据（任一成立即不拒答）：
+    #   a) rerank 分数达标
+    #   b) 全文命中（精确错误码 / 关键词）
+    #   c) 语义强命中：余弦 ≥ RAG_SEMANTIC_FLOOR
     top = out[0]
     lex_hit = lex_rank.get(top.chunk_id) is not None
-    if top.rerank_score < settings.rag_reject_score and not lex_hit:
+    strong_semantic = top.cosine >= settings.rag_semantic_floor
+
+    if (
+        top.rerank_score < settings.rag_reject_score
+        and not lex_hit
+        and not strong_semantic
+    ):
         for h in out:
             h.rejected = True
         log.info(
-            "rag reject: top rerank=%.3f < %.2f and no lexical hit",
+            "rag reject: rerank=%.3f(<%.2f) lex=%s cos=%.3f(<%.2f)",
             top.rerank_score,
             settings.rag_reject_score,
+            lex_hit,
+            top.cosine,
+            settings.rag_semantic_floor,
         )
 
     return [h.as_dict() for h in out]

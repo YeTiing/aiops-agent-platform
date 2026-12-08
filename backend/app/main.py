@@ -45,7 +45,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             from app.rag.ingest import ingest_directory
 
             stats = await ingest_directory()
-            log.info("kb bootstrap: %s", stats.as_dict())
+            if stats.failed:
+                log.error("kb bootstrap FAILED: %s", (stats.errors or [])[:3])
+            else:
+                log.info("kb bootstrap: %s", stats.as_dict())
         except Exception as exc:  # noqa: BLE001
             log.warning("kb bootstrap skipped: %s", exc)
 
@@ -101,12 +104,19 @@ app.include_router(metrics_api.router)
 async def healthz() -> dict[str, Any]:
     from app.agent.llm import llm_available
     from app.mcp_servers.registry import REGISTRY
+    from app.rag.embedder import embedding_status
 
     return {
         "status": "ok",
         "env": settings.aiops_env,
         "execute_mode": settings.execute_mode,
         "kill_switch": settings.kill_switch,
-        "llm": llm_available(),
+        "llm": {
+            "available": llm_available(),
+            "base_url": settings.llm_base_url,
+            "model": settings.llm_model,
+            "mode": "llm" if llm_available() else "rule-fallback",
+        },
+        "embedding": embedding_status(),
         "tools": len(REGISTRY.all()),
     }

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -35,8 +36,12 @@ async def main() -> int:
     load_all_tools()
     await init_db()
 
-    target = args.dir or settings.knowledge_dir
+    target = args.dir or settings.knowledge_path
     print(f"知识库目录: {target}")
+    if not os.path.isdir(target):
+        print(f"错误：目录不存在。请检查 KNOWLEDGE_DIR 配置（当前=.env 的 {settings.knowledge_dir}）")
+        await dispose_db()
+        return 1
     print(f"嵌入后端  : {'远端 ' + settings.embedding_model if settings.embedding_base_url else '本地哈希降级（未配 EMBEDDING_BASE_URL）'}")
     print(f"向量维度  : {settings.embedding_dim}")
     print(f"切片上限  : {settings.rag_chunk_max_chars} 字符\n")

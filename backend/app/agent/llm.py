@@ -34,6 +34,7 @@ class LLMResponse:
     usage: dict[str, int]
     model: str
     fallback: bool = False
+    reasoning: str = ""
 
 
 def llm_available() -> bool:
@@ -61,6 +62,7 @@ async def chat(
         "model": settings.llm_model,
         "messages": messages,
         "temperature": settings.llm_temperature if temperature is None else temperature,
+        "max_tokens": settings.llm_max_tokens,
     }
     if tools:
         payload["tools"] = tools
@@ -81,11 +83,18 @@ async def chat(
             data = resp.json()
             choice = (data.get("choices") or [{}])[0]
             msg = choice.get("message") or {}
+            content = msg.get("content") or ""
+            # 自建网关常把思维链放在 reasoning_content：
+            # 若 content 为空而 reasoning 有内容，说明模型只输出了思考，不能当答案用。
+            reasoning = msg.get("reasoning_content") or ""
+            if settings.llm_strip_reasoning:
+                content = content.strip()
             return LLMResponse(
-                content=msg.get("content") or "",
+                content=content,
                 tool_calls=msg.get("tool_calls") or [],
                 usage=data.get("usage") or {},
                 model=data.get("model") or settings.llm_model,
+                reasoning=reasoning if not settings.llm_strip_reasoning else "",
             )
         except (httpx.HTTPError, LLMError, KeyError, ValueError) as exc:
             last_exc = exc

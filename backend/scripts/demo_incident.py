@@ -69,6 +69,7 @@ async def main() -> int:
     parser.add_argument("--scenario", default="channel", choices=["channel", "disk", "stream", "qa"])
     parser.add_argument("--approve", action="store_true", help="遇到 L2 时自动批准")
     parser.add_argument("--reject", action="store_true", help="遇到 L2 时自动拒绝")
+    parser.add_argument("--reingest", action="store_true", help="强制重建知识库")
     parser.add_argument("--wait", type=int, default=0, help="执行后等待秒数（观察状态）")
     args = parser.parse_args()
 
@@ -85,12 +86,27 @@ async def main() -> int:
     if args.approve:
         settings.execute_mode = "execute"
 
-    # dev 下自动灌知识库，保证 RAG 有料
+    # 演示脚本必须自给自足：每次运行都确保知识库已入库。
+    # （曾经踩过：手工删库后直接演示，RAG 命中 0 条，被误判为"检索坏掉"）
     try:
+        from sqlalchemy import func, select
+
+        from app.db import session_scope as _scope
+        from app.models.orm import RagChunk
         from app.rag.ingest import ingest_directory
 
-        stats = await ingest_directory(settings.knowledge_dir)
-        log.info("知识库: %s", stats.as_dict())
+        async with _scope() as _s:
+            existing = int((await _s.execute(select(func.count(RagChunk.id)))).scalar() or 0)
+
+        if existing == 0 or args.reingest:
+            stats = await ingest_directory(settings.knowledge_path, force=args.reingest)
+            log.info("知识库已灌入: %s", stats.as_dict())
+            if stats.failed:
+                log.error(
+                    "知识库入库有问题（RAG 会无命中）: %s", (stats.errors or [])[:3]
+                )
+        else:
+            log.info("知识库已就绪（%d 个切片）", existing)
     except Exception as exc:  # noqa: BLE001
         log.warning("知识库初始化跳过: %s", exc)
 

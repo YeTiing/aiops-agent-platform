@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, field_validator
@@ -60,12 +61,19 @@ class Settings(BaseSettings):
     llm_model: str = Field(default="gpt-4o-mini", alias="LLM_MODEL")
     llm_temperature: float = Field(default=0.1, alias="LLM_TEMPERATURE")
     llm_timeout: float = Field(default=60.0, alias="LLM_TIMEOUT")
+    llm_max_tokens: int = Field(default=2000, alias="LLM_MAX_TOKENS")
+    # 自建网关（如 command-code proxy）支持 reasoning_content 分离输出；
+    # 置 true 时只取 content，忽略思维链，避免污染 JSON 解析。
+    llm_strip_reasoning: bool = Field(default=True, alias="LLM_STRIP_REASONING")
 
     # ── Embedding / Rerank ──
     embedding_base_url: str = Field(default="", alias="EMBEDDING_BASE_URL")
     embedding_api_key: str = Field(default="", alias="EMBEDDING_API_KEY")
     embedding_model: str = Field(default="bge-m3", alias="EMBEDDING_MODEL")
     embedding_dim: int = Field(default=1024, alias="EMBEDDING_DIM")
+    # 阿里云百炼单次最多 10 条，超了直接 400，必须分片
+    embedding_batch: int = Field(default=10, alias="EMBEDDING_BATCH")
+    embedding_timeout: float = Field(default=60.0, alias="EMBEDDING_TIMEOUT")
     rerank_base_url: str = Field(default="", alias="RERANK_BASE_URL")
     rerank_api_key: str = Field(default="", alias="RERANK_API_KEY")
     rerank_model: str = Field(default="bge-reranker-v2-m3", alias="RERANK_MODEL")
@@ -88,6 +96,8 @@ class Settings(BaseSettings):
     rag_top_k: int = Field(default=5, alias="RAG_TOP_K")
     rag_rrf_k: int = Field(default=60, alias="RAG_RRF_K")
     rag_reject_score: float = Field(default=0.35, alias="RAG_REJECT_SCORE")
+    # 语义强命中下限：原始余弦 ≥ 该值即可视为有效证据，不受保守的 rerank 分否决
+    rag_semantic_floor: float = Field(default=0.40, alias="RAG_SEMANTIC_FLOOR")
     rag_chunk_max_chars: int = Field(default=1200, alias="RAG_CHUNK_MAX_CHARS")
     rag_candidate_pool: int = Field(default=40, alias="RAG_CANDIDATE_POOL")
 
@@ -124,6 +134,38 @@ class Settings(BaseSettings):
     def execution_allowed(self) -> bool:
         """L1/L2 动作是否允许真正执行（plan 模式 / kill switch 都拦截）。"""
         return self.execute_mode == "execute" and not self.kill_switch
+
+
+    @property
+    def knowledge_path(self) -> str:
+        """知识库绝对路径。
+
+        坑：.env 里写 `KNOWLEDGE_DIR=knowledge` 时，相对路径会按**当前工作目录**解析。
+        从 backend/ 启动就变成 backend/knowledge（不存在），扫描结果为 0 且不报错，
+        表现为"检索总说无命中"，极难定位。
+        这里统一解析：相对路径优先按仓库根解析，其次按 cwd。
+        """
+        raw = self.knowledge_dir
+        p = Path(raw)
+        if p.is_absolute():
+            return str(p)
+
+        # backend/app/config.py -> backend/app -> backend -> 仓库根
+        repo_root = Path(__file__).resolve().parents[2]
+        candidates = [
+            repo_root / raw,          # <repo>/knowledge   ← 期望
+            Path.cwd() / raw,         # <cwd>/knowledge
+            Path.cwd().parent / raw,  # 从 backend/ 启动时
+        ]
+        for c in candidates:
+            if c.is_dir():
+                return str(c.resolve())
+        # 都不存在时返回仓库根下的路径，让上层能打印出"期望位置"
+        return str((repo_root / raw).resolve())
+
+    @property
+    def knowledge_path_exists(self) -> bool:
+        return Path(self.knowledge_path).is_dir()
 
 
 @lru_cache(maxsize=1)

@@ -23,8 +23,12 @@ os.environ.update(
         "SQLITE_PATH": str(ROOT / "data" / "test_aiops.db"),
         "KNOWLEDGE_DIR": str(ROOT.parent / "knowledge"),
         "PROMETHEUS_URL": "http://127.0.0.1:19999",  # 故意不可达，测降级
+        # 测试必须离线：不调真实 LLM / 不消耗 embedding 额度。
+        # 有意把 key 清空，验证"无 LLM 时规则模式仍能出报告"这条降级路径。
         "LLM_API_KEY": "",
+        "LLM_BASE_URL": "http://127.0.0.1:19999/v1",
         "EMBEDDING_BASE_URL": "",
+        "EMBEDDING_API_KEY": "",
         "RERANK_BASE_URL": "",
         "LARK_WEBHOOK": "",
         "VERIFY_WAIT_SECONDS": "5",

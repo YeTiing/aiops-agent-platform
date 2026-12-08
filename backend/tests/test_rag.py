@@ -146,7 +146,32 @@ async def test_ingest_directory_real_knowledge(clean_db) -> None:
     """仓库里的 knowledge/ 必须能完整入库。"""
     from app.rag.ingest import ingest_directory
 
-    stats = await ingest_directory(settings.knowledge_dir)
+    stats = await ingest_directory(settings.knowledge_path)
     assert stats.scanned > 0, "knowledge 目录应有文档"
     assert stats.failed == 0, f"入库失败: {stats.errors}"
     assert stats.chunks_written > 0
+
+
+async def test_ingest_missing_dir_fails_loudly(clean_db) -> None:
+    """回归：目录不存在时必须报错，不能静默返回 0。
+
+    曾经的缺陷：KNOWLEDGE_DIR 是相对路径，从 backend/ 启动被解析成
+    backend/knowledge（不存在），扫描 0 个文件且**不报任何错**，
+    表现为"检索永远无命中"，排查时被误认为算法/语料问题。
+    """
+    from app.rag.ingest import ingest_directory
+
+    stats = await ingest_directory("__definitely_not_exist__")
+    assert stats.failed == 1
+    assert stats.errors and "不存在" in stats.errors[0]
+    assert stats.scanned == 0
+
+
+def test_knowledge_path_is_absolute_and_exists() -> None:
+    """KNOWLEDGE_DIR 无论是相对还是绝对，都必须解析到真实存在的目录。"""
+    from pathlib import Path
+
+    p = Path(settings.knowledge_path)
+    assert p.is_absolute(), f"knowledge_path 必须是绝对路径，实际 {p}"
+    assert p.is_dir(), f"knowledge_path 不存在: {p}"
+    assert settings.knowledge_path_exists is True

@@ -52,6 +52,7 @@ backend/.uv.log
 backend/.uv.err
 backend/.p*.txt
 backend/.t_*.txt
+backend/.*.txt
 backend/.npm*.txt
 backend/.pnpm*.txt
 backend/.build.txt

@@ -147,6 +147,11 @@ async def _remote_embed(texts: list[str]) -> list[list[float]]:
     url = f"{settings.embedding_base_url.rstrip('/')}/embeddings"
     headers = {"Authorization": f"Bearer {settings.embedding_api_key}"}
     payload: dict[str, Any] = {"model": settings.embedding_model, "input": texts}
+    # text-embedding-v4/v3 支持 dimensions；固定维度的模型（bge-m3、qwen3.7）
+    # 传了会报 InvalidParameter，所以必须显式开关控制。
+    if settings.embedding_send_dimensions:
+        payload["dimensions"] = settings.embedding_dim
+
     async with httpx.AsyncClient(timeout=httpx.Timeout(settings.embedding_timeout)) as client:
         resp = await client.post(url, json=payload, headers=headers)
         if resp.status_code != 200:
@@ -160,7 +165,8 @@ async def _remote_embed(texts: list[str]) -> list[list[float]]:
     if dim != settings.embedding_dim:
         raise ValueError(
             f"embedding 维度不匹配: 模型返回 {dim}，配置 EMBEDDING_DIM={settings.embedding_dim}。"
-            f"改维度必须重建 rag_chunks 表与向量索引。"
+            f"若模型支持指定维度请设 EMBEDDING_SEND_DIMENSIONS=true；"
+            f"否则改维度必须重建 rag_chunks 表与向量索引。"
         )
     return vecs
 

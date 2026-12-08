@@ -16,6 +16,7 @@ log = logging.getLogger(__name__)
 
 
 async def record_audit(incident_id: str, step_no: int, res: ToolResult) -> None:
+    """写审计。args 由 ToolResult 携带（见 registry.invoke_tool 的 args 留存）。"""
     try:
         async with session_scope() as session:
             session.add(
@@ -24,7 +25,7 @@ async def record_audit(incident_id: str, step_no: int, res: ToolResult) -> None:
                     step_no=step_no,
                     tool_name=res.tool_name,
                     risk_level=res.risk_level,
-                    args_json={},
+                    args_json=getattr(res, "args", None) or {},
                     result_summary=res.summary[:2000] if res.summary else None,
                     result_hash=res.result_hash,
                     duration_ms=res.duration_ms,

@@ -145,6 +145,7 @@ async def verify_and_maybe_rollback(
 
     if all_healthy:
         log.info("incident %s: verify passed", incident_id)
+        _observe_remediation("success", tool_name)
         return {
             "executed": True,
             "passed": True,
@@ -155,6 +156,7 @@ async def verify_and_maybe_rollback(
     log.warning("incident %s: verify failed, rolling back", incident_id)
     rollback = await rollback_action(tool_name, args, snapshot)
     await mark_action_rollback(incident_id, action_id, rollback.get("error"))
+    _observe_remediation("rollback", tool_name)
     return {
         "executed": True,
         "passed": False,
@@ -162,6 +164,18 @@ async def verify_and_maybe_rollback(
         "rollback": rollback,
         "detail": detail,
     }
+
+
+def _observe_remediation(result: str, tool_name: str) -> None:
+    """埋点：自愈结果分布。Grafana「自愈成功率」与告警 AIOpsRemediationFailureRate 依赖它。"""
+    try:
+        from app.api.metrics import REMEDIATION
+        from app.mcp_servers.registry import REGISTRY
+
+        spec = REGISTRY.get(tool_name)
+        REMEDIATION.labels(result=result, risk=spec.risk_level if spec else "unknown").inc()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ══════════════════ 回滚 ══════════════════

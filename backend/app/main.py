@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
@@ -59,9 +60,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings.kill_switch,
         "on" if settings.llm_api_key else "off(rule-mode)",
     )
+
+    # 审批超时巡检（文档 5.1：L2 15 分钟未审批自动拒绝）
+    from app.services.approval_sweeper import approval_sweeper
+
+    stop_sweeper = asyncio.Event()
+    sweeper_task = asyncio.create_task(approval_sweeper(stop_sweeper))
+
     try:
         yield
     finally:
+        stop_sweeper.set()
+        try:
+            await asyncio.wait_for(sweeper_task, timeout=5)
+        except (TimeoutError, asyncio.CancelledError):
+            sweeper_task.cancel()
+
         from app.api.webhook import drain_background
 
         try:

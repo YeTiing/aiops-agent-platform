@@ -71,6 +71,10 @@ class Settings(BaseSettings):
     embedding_api_key: str = Field(default="", alias="EMBEDDING_API_KEY")
     embedding_model: str = Field(default="bge-m3", alias="EMBEDDING_MODEL")
     embedding_dim: int = Field(default=1024, alias="EMBEDDING_DIM")
+    # 部分模型（如阿里 text-embedding-v4/v3）支持用请求参数指定输出维度，
+    # 而另一些（如 bge-m3、qwen3.7-embedding）维度固定、传了会报错。
+    # 置 true 时把 EMBEDDING_DIM 作为 dimensions 传入请求体。
+    embedding_send_dimensions: bool = Field(default=False, alias="EMBEDDING_SEND_DIMENSIONS")
     # 阿里云百炼单次最多 10 条，超了直接 400，必须分片
     embedding_batch: int = Field(default=10, alias="EMBEDDING_BATCH")
     embedding_timeout: float = Field(default=60.0, alias="EMBEDDING_TIMEOUT")

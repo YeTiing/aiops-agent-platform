@@ -258,9 +258,11 @@ async def diagnose_agent_node(state: IncidentState) -> dict[str, Any]:
     ]
 
     root_cause = state.get("root_cause") or ""
+    hit_cap = False
     for step in range(settings.recursion_limit):
         if used >= settings.max_tool_calls:
             log.info("incident %s hit tool call cap %d", incident_id, settings.max_tool_calls)
+            hit_cap = True
             break
         try:
             resp = await chat(messages, tools=tools, tool_choice="auto")
@@ -303,6 +305,36 @@ async def diagnose_agent_node(state: IncidentState) -> dict[str, Any]:
         except LLMError:
             root_cause = (resp.content or "").strip()
             break
+
+    # 撞到工具上限时，模型还没给出结论 —— 必须强制收敛，
+    # 否则 root_cause 为空会让下游 plan 生成空计划、图走不到 report，
+    # 工单永远停在 running（无报告、MTTR 算不出）。
+    if hit_cap and not root_cause:
+        log.warning("incident %s: tool cap reached without conclusion, forcing wrap-up", incident_id)
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "工具调用已达上限，不能再调用任何工具。"
+                    "请仅基于上面已返回的证据，立即输出 JSON："
+                    '{"root_cause": "...", "confidence": 0.0, "missing": ["..."]}'
+                    "如果证据不足，root_cause 必须明确写'证据不足以定位到单一根因'并说明缺什么。"
+                ),
+            }
+        )
+        try:
+            resp = await chat(messages, json_mode=True)
+            obj = parse_json_loose(resp.content)
+            root_cause = str(obj.get("root_cause") or "").strip()
+        except LLMError as exc:
+            log.warning("incident %s: wrap-up llm failed: %s", incident_id, exc)
+
+        if not root_cause:
+            diag = _rule_diagnosis(payload, evidences)
+            root_cause = (
+                f"已达工具调用上限（{settings.max_tool_calls} 次），"
+                f"未能收敛到单一根因。{diag['root_cause']}"
+            )
 
     if not root_cause:
         root_cause = _rule_diagnosis(payload, evidences)["root_cause"]
@@ -517,15 +549,48 @@ async def human_approval_node(state: IncidentState) -> dict[str, Any]:
         "timeout_minutes": settings.approval_timeout_minutes,
     }
 
+    # 推送审批卡片（飞书/企微）。失败不阻断流程 —— 控制台审批页始终可用。
+    try:
+        from app.services.notifier import notify_approval_needed
+
+        await notify_approval_needed(approval_payload)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("审批通知发送失败（不影响控制台审批）: %s", exc)
+
+    _gauge_pending_approval(+1)
+
     # 阻塞点：图状态被 checkpointer 持久化，进程重启也能恢复
     decision = interrupt(approval_payload)
-
     status = "approved" if (decision or {}).get("decision") == "approve" else "rejected"
     await set_incident_fields(incident_id, status=status)
+    _gauge_pending_approval(-1)
     return {
         "approval_status": status,
         "approval_decision": decision or {"decision": "reject", "reason": "no decision"},
     }
+
+
+def _gauge_pending_approval(delta: int) -> None:
+    """维护待审批队列长度指标（Grafana 与 AIOpsIncidentBacklog 告警依赖）。"""
+    try:
+        from app.api.metrics import INCIDENTS_PENDING_APPROVAL
+
+        INCIDENTS_PENDING_APPROVAL.inc(delta)
+        if INCIDENTS_PENDING_APPROVAL._value.get() < 0:  # type: ignore[attr-defined]
+            INCIDENTS_PENDING_APPROVAL.set(0)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _observe_incident(severity: str, status: str, duration_sec: float | None) -> None:
+    """埋点：工单耗时直方图（MTTR 看板依赖）。"""
+    try:
+        from app.api.metrics import INCIDENT_DURATION
+
+        if duration_sec is not None and duration_sec >= 0:
+            INCIDENT_DURATION.observe(duration_sec)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ══════════════════════════ 5a. L1 自动执行 ══════════════════════════
@@ -754,6 +819,45 @@ async def report_node(state: IncidentState) -> dict[str, Any]:
     await set_incident_fields(
         incident_id, report_md=report, status=final_status, resolved_at=datetime.now(UTC)
     )
+
+    # MTTR 埋点：报告节点是工单闭环的终点
+    try:
+        from sqlalchemy import select
+
+        from app.db import session_scope
+        from app.models.orm import Incident
+
+        async with session_scope() as session:
+            inc = await session.get(Incident, incident_id)
+            if inc is not None and inc.created_at is not None:
+                created = (
+                    inc.created_at
+                    if inc.created_at.tzinfo
+                    else inc.created_at.replace(tzinfo=UTC)
+                )
+                _observe_incident(
+                    inc.severity,
+                    final_status,
+                    (datetime.now(UTC) - created).total_seconds(),
+                )
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 结论通知（飞书/企微）。失败不阻断。
+    try:
+        from app.services.notifier import notify_summary
+
+        await notify_summary(
+            incident_id=incident_id,
+            title=state.get("query") or "",
+            severity="critical",
+            root_cause=root_cause,
+            report=report,
+            status=final_status,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("结论通知发送失败: %s", exc)
+
     return {"final_report": report}
 
 

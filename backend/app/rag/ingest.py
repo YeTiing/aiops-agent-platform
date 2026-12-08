@@ -20,7 +20,7 @@ from app.config import settings
 from app.db import session_scope
 from app.models.orm import RagChunk, RagDocument
 from app.rag.chunker import Chunk, chunk_file
-from app.rag.embedder import embed_texts
+from app.rag.embedder import embed_texts, embedding_status
 
 log = logging.getLogger(__name__)
 
@@ -188,6 +188,17 @@ async def ingest_directory(
             stats.skipped += 1
 
     log.info("ingest done: %s", stats.as_dict())
+
+    # 入库结束后显式报告向量空间：哈希降级与远程向量**不可混用**，
+    # 混了检索会明显退化（且不会报错）。这是必须在日志与 healthz 里可见的关键状态。
+    status = embedding_status()
+    if status["mode"] != "remote":
+        log.warning(
+            "向量空间 = %s（非语义）。若库内原本是远程向量，请先清空 rag_chunks 再重建，"
+            "否则两套空间混在一起会导致检索退化。原因: %s",
+            status["mode"],
+            status["reason"],
+        )
     return stats
 
 

@@ -1,0 +1,11 @@
+# 构建上下文之外的忽略项（减小镜像、避免把本机 venv 打进去）
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+data/
+*.db
+tests/
+.env

@@ -38,10 +38,9 @@ route:
 receivers:
   - name: aiops-webhook
     webhook_configs:
-      - url: http://backend:8000/api/v1/webhook/alertmanager
+      - url: http://zephyr-aiops-backend:8000/api/v1/webhook/alertmanager
         send_resolved: true
         max_alerts: 20
-        timeout: 10s
         http_config:
           authorization:
             type: Bearer
@@ -49,10 +48,9 @@ receivers:
 
   - name: aiops-webhook-critical
     webhook_configs:
-      - url: http://backend:8000/api/v1/webhook/alertmanager
+      - url: http://zephyr-aiops-backend:8000/api/v1/webhook/alertmanager
         send_resolved: true
         max_alerts: 20
-        timeout: 10s
         http_config:
           authorization:
             type: Bearer
@@ -60,10 +58,9 @@ receivers:
 
   - name: aiops-webhook-lowprio
     webhook_configs:
-      - url: http://backend:8000/api/v1/webhook/alertmanager
+      - url: http://zephyr-aiops-backend:8000/api/v1/webhook/alertmanager
         send_resolved: true
         max_alerts: 50
-        timeout: 10s
         http_config:
           authorization:
             type: Bearer

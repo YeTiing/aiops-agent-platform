@@ -150,6 +150,9 @@ class ToolResult:
     duration_ms: int
     error: str | None = None
     result_hash: str | None = None
+    # 调用参数：审计需要能还原"用什么参数调的"，
+    # 否则 tool_audit_logs.args_json 永远是空对象，事后无法复盘。
+    args: dict[str, Any] = field(default_factory=dict)
 
     def to_evidence(self) -> dict[str, Any]:
         return {
@@ -159,6 +162,7 @@ class ToolResult:
             "detail": {
                 "ok": self.ok,
                 "hash": self.result_hash,
+                "args": _truncate_data(self.args, limit=1000),
                 "data": _truncate_data(self.data),
             },
         }
@@ -213,6 +217,7 @@ async def invoke_tool(
             data = await spec.func(**(args or {}))
         duration_ms = int((time.perf_counter() - started) * 1000)
         payload = json.dumps(data, ensure_ascii=False, default=str, sort_keys=True)
+        _observe_tool(name, spec.risk_level, True, duration_ms)
         return ToolResult(
             tool_name=name,
             risk_level=spec.risk_level,
@@ -221,10 +226,12 @@ async def invoke_tool(
             summary=_summarize(name, data),
             duration_ms=duration_ms,
             result_hash=hashlib.sha256(payload.encode()).hexdigest()[:32],
+            args=args,
         )
     except TimeoutError:
         duration_ms = int((time.perf_counter() - started) * 1000)
         log.warning("tool %s timeout after %.1fs", name, spec.effective_timeout)
+        _observe_tool(name, spec.risk_level, False, duration_ms)
         return ToolResult(
             tool_name=name,
             risk_level=spec.risk_level,
@@ -232,10 +239,12 @@ async def invoke_tool(
             data=None,
             summary=f"{name} 超时（>{spec.effective_timeout:.0f}s）",
             duration_ms=duration_ms,
+            args=args,
             error=f"timeout after {spec.effective_timeout:.0f}s",
         )
     except ToolError as exc:
         duration_ms = int((time.perf_counter() - started) * 1000)
+        _observe_tool(name, spec.risk_level, False, duration_ms)
         return ToolResult(
             tool_name=name,
             risk_level=spec.risk_level,
@@ -243,11 +252,13 @@ async def invoke_tool(
             data=None,
             summary=f"{name} 失败: {exc.message}",
             duration_ms=duration_ms,
+            args=args,
             error=f"{exc.code}: {exc.message}",
         )
     except Exception as exc:  # noqa: BLE001
         duration_ms = int((time.perf_counter() - started) * 1000)
         log.exception("tool %s raised", name)
+        _observe_tool(name, spec.risk_level, False, duration_ms)
         return ToolResult(
             tool_name=name,
             risk_level=spec.risk_level,
@@ -255,8 +266,20 @@ async def invoke_tool(
             data=None,
             summary=f"{name} 异常: {type(exc).__name__}",
             duration_ms=duration_ms,
+            args=args,
             error=f"{type(exc).__name__}: {exc}",
         )
+
+
+def _observe_tool(name: str, risk: str, ok: bool, duration_ms: int) -> None:
+    """埋点：工具调用次数与耗时。Grafana 的自愈/MTR 看板依赖这些。"""
+    try:
+        from app.api.metrics import TOOL_CALLS, TOOL_DURATION
+
+        TOOL_CALLS.labels(tool=name, risk=risk, ok=str(ok).lower()).inc()
+        TOOL_DURATION.labels(tool=name).observe(duration_ms / 1000.0)
+    except Exception:  # noqa: BLE001 - 埋点失败绝不能影响工具本身
+        pass
 
 
 def _summarize(name: str, data: Any) -> str:

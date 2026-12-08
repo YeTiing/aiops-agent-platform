@@ -1,7 +1,7 @@
-# ══════════════════════════════════════════════════════════════
-# AIOps 平台初始化：pgvector + 业务表 + 审计表 + RAG 表
-# 在 docker-entrypoint-initdb.d 里以 aiops 用户执行
-# ══════════════════════════════════════════════════════════════
+-- ══════════════════════════════════════════════════════════════
+-- AIOps 平台初始化：pgvector + 业务表 + 审计表 + RAG 表
+-- 在 docker-entrypoint-initdb.d 里以 aiops 用户执行
+-- ══════════════════════════════════════════════════════════════
 
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_trgm;

@@ -227,6 +227,15 @@ services:
       REDIS_URL: redis://zephyr-aiops-redis:6379/0
       PROMETHEUS_URL: http://zephyr-aiops-prometheus:9090
       GRAFANA_URL: http://zephyr-aiops-grafana:3000
+      # 容器内访问宿主机上的 LLM 网关：用 host.docker.internal。
+      # 注意（已知环境限制）：某些只服务本机回环的 Node 网关对来自 docker 网桥的
+      # 请求会返回 RemoteProtocolError（实测 3050 就是如此）。这类情况请：
+      #   a) 直接把 LLM_BASE_URL 指向公网/内网可达端点，或
+      #   b) 用 --network host 起 backend，或
+      #   c) 在 .env 里显式覆盖 LLM_BASE_URL
+      LLM_BASE_URL: ${LLM_BASE_URL_CONTAINER:-http://host.docker.internal:3050/v1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "${BACKEND_PORT:-18000}:8000"
     depends_on:

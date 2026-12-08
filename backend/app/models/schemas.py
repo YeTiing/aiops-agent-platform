@@ -107,6 +107,7 @@ class IncidentSummary(BaseModel):
     status: str
     risk_level: str | None
     intent: str | None
+    source: str = "alert"
     created_at: datetime
     resolved_at: datetime | None
     duration_sec: int | None = None
@@ -118,7 +119,6 @@ class IncidentSummary(BaseModel):
 
 class IncidentDetail(IncidentSummary):
     fingerprint: str
-    source: str
     alert_payload: dict[str, Any]
     root_cause: str | None
     remediation_plan: dict[str, Any] | None

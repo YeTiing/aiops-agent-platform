@@ -28,12 +28,31 @@ log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1", tags=["webhook"])
 
-# 后台任务集：防止 GC 掉正在跑的任务
+# 后台任务集：防止 GC 掉正在跑的任务；同时供关闭时统一回收
 _BACKGROUND: set[asyncio.Task[Any]] = set()
 
 
 def _new_incident_id() -> str:
     return "inc_" + datetime.now(UTC).strftime("%Y%m%d_%H%M%S_") + f"{id(object()):x}"[-6:]
+
+
+async def drain_background(timeout: float = 30.0) -> int:
+    """等待/取消所有后台排障任务。
+
+    为什么必须有：webhook 用 create_task 拉起图，若进程退出前不回收，
+    协程会挂到解释器关闭，表现为 "coroutine ... was never awaited"，
+    并在测试中导致 pytest 卡住不退出。
+    """
+    if not _BACKGROUND:
+        return 0
+    pending = list(_BACKGROUND)
+    done, still = await asyncio.wait(pending, timeout=timeout)
+    for t in still:
+        t.cancel()
+    if still:
+        await asyncio.gather(*still, return_exceptions=True)
+    _BACKGROUND.clear()
+    return len(done)
 
 
 async def _run_incident(incident_id: str) -> None:

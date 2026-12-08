@@ -644,7 +644,14 @@ async def qa_node(state: IncidentState) -> dict[str, Any]:
             f"最高相关性：{hits[0]['score'] if hits else 0:.3f}（阈值 {settings.rag_reject_score}）\n\n"
             "建议补充该报错码对应的 SOP 文档后重试。"
         )
-        await set_incident_fields(incident_id, root_cause=report, report_md=report)
+        # 拒答也是"处理完成"：必须落 resolved，否则工单永远停在 running
+        await set_incident_fields(
+            incident_id,
+            root_cause=report,
+            report_md=report,
+            status="resolved",
+            resolved_at=datetime.now(UTC),
+        )
         return {
             "evidences": [res.to_evidence()],
             "final_report": report,
@@ -670,7 +677,12 @@ async def qa_node(state: IncidentState) -> dict[str, Any]:
     else:
         answer = _qa_extractive(query, hits)
 
-    await set_incident_fields(incident_id, report_md=answer, status="resolved")
+    await set_incident_fields(
+        incident_id,
+        report_md=answer,
+        status="resolved",
+        resolved_at=datetime.now(UTC),
+    )
     return {"evidences": [res.to_evidence()], "final_report": answer}
 
 

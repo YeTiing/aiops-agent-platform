@@ -46,3 +46,14 @@ desktop.ini
 .idea/
 .vscode/
 *.swp
+
+# ───────────────── 本地临时调试文件 ─────────────────
+backend/.uv.log
+backend/.uv.err
+backend/.p*.txt
+backend/.t_*.txt
+backend/.npm*.txt
+backend/.pnpm*.txt
+backend/.build.txt
+frontend/.vite.log
+frontend/*.txt

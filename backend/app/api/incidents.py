@@ -58,6 +58,7 @@ async def list_incidents(
             status=r.status,
             risk_level=r.risk_level,
             intent=r.intent,
+            source=r.source,
             created_at=r.created_at,
             resolved_at=r.resolved_at,
             duration_sec=_duration(r),
@@ -67,12 +68,23 @@ async def list_incidents(
     return IncidentPage(total=total, items=items)
 
 
-def _duration(r: Incident) -> int | None:
-    if not r.created_at:
+def _as_aware(dt: datetime | None) -> datetime | None:
+    """SQLite 会把 TIMESTAMPTZ 读回成 naive datetime，统一补上 UTC。
+
+    否则 resolved - created 会抛
+    "can't subtract offset-naive and offset-aware datetimes"。
+    """
+    if dt is None:
         return None
-    end = r.resolved_at or datetime.now(UTC)
-    created = r.created_at if r.created_at.tzinfo else r.created_at.replace(tzinfo=UTC)
-    return int((end - created).total_seconds())
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _duration(r: Incident) -> int | None:
+    created = _as_aware(r.created_at)
+    if created is None:
+        return None
+    end = _as_aware(r.resolved_at) or datetime.now(UTC)
+    return max(0, int((end - created).total_seconds()))
 
 
 @router.get("/incidents/{incident_id}", response_model=IncidentDetail)

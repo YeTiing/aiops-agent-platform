@@ -59,6 +59,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        from app.api.webhook import drain_background
+
+        try:
+            drained = await drain_background(timeout=20)
+            if drained:
+                log.info("drained %d background incident tasks", drained)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("drain background failed: %s", exc)
+
         await close_checkpointer()
         await dispose_engine()
         await close_kv()

@@ -22,6 +22,7 @@ class KVBackend(Protocol):
     async def set(self, key: str, value: str, ttl: int) -> None: ...
     async def delete(self, key: str) -> None: ...
     async def incr(self, key: str, ttl: int) -> int: ...
+    async def scan_keys(self, pattern: str, limit: int = 100) -> list[str]: ...
     async def close(self) -> None: ...
 
 
@@ -70,6 +71,21 @@ class MemoryBackend:
             self._data[key] = (str(n), exp)
             return n
 
+    async def scan_keys(self, pattern: str, limit: int = 100) -> list[str]:
+        """按 glob 模式匹配（支持 * 与 ?），与 Redis SCAN 语义对齐。"""
+        import fnmatch
+
+        out: list[str] = []
+        async with self._lock:
+            for key in list(self._data.keys()):
+                if self._alive(key) is None:
+                    continue
+                if fnmatch.fnmatch(key, pattern):
+                    out.append(key)
+                    if len(out) >= limit:
+                        break
+        return out
+
     async def close(self) -> None:
         self._data.clear()
 
@@ -98,6 +114,21 @@ class RedisBackend:
             pipe.expire(key, ttl)
             res = await pipe.execute()
         return int(res[0])
+
+    async def scan_keys(self, pattern: str, limit: int = 100) -> list[str]:
+        """用 SCAN 游标遍历，绝不用 KEYS（KEYS 会阻塞整个 Redis 实例）。
+
+        count 给一个偏大的提示值，减少往返；最多返回 limit 个。
+        """
+        out: list[str] = []
+        cursor = 0
+        while True:
+            cursor, keys = await self._r.scan(cursor=cursor, match=pattern, count=500)
+            out.extend(keys)
+            if len(out) >= limit:
+                return out[:limit]
+            if cursor == 0:
+                return out
 
     async def close(self) -> None:
         await self._r.aclose()

@@ -157,6 +157,21 @@ async def verify_and_maybe_rollback(
     rollback = await rollback_action(tool_name, args, snapshot)
     await mark_action_rollback(incident_id, action_id, rollback.get("error"))
     _observe_remediation("rollback", tool_name)
+
+    # 回滚成功后必须释放 L1 冷却锁：
+    # 冷却锁的目的是防止"同一对象反复自动处置"造成震荡，
+    # 但那次处置已经被撤销了，若还占着锁，接下来 30 分钟内同对象再告警
+    # 就无法自动处置（明明什么都没做也要等半小时）——这不是防震荡，是失效。
+    if rollback.get("ok"):
+        try:
+            from app.agent.policy import target_key_for
+            from app.redis_client import release_remediate_cooldown
+
+            await release_remediate_cooldown(target_key_for(tool_name, args))
+            log.info("incident %s: released cooldown lock after rollback", incident_id)
+        except Exception as exc:  # noqa: BLE001 - 释放失败不影响回滚结论
+            log.warning("release cooldown failed for %s: %s", incident_id, exc)
+
     return {
         "executed": True,
         "passed": False,
@@ -213,11 +228,37 @@ async def rollback_action(
         return {"ok": restored > 0, "restored": restored}
 
     if tool_name == "purge_cache_keys":
-        return {
-            "ok": False,
-            "error": "缓存回滚需要按 dump 存档逐条写回；当前仅记录存档，必要时人工恢复",
-            "dump_available": bool(snap.get("dump")),
-        }
+        # 用执行后回写的 dump 存档逐条写回业务 Redis
+        dump = (snapshot or {}).get("payload", {}).get("dump") if isinstance(snapshot, dict) else None
+        if not dump and isinstance(snapshot, dict):
+            dump = snapshot.get("dump")
+        if not dump:
+            return {
+                "ok": False,
+                "error": "缺少 dump 存档，无法恢复被清理的 Key",
+            }
+        import os
+
+        from app.redis_client import RedisBackend
+
+        biz_url = os.getenv("NEWAPI_REDIS_URL", "").strip()
+        if not biz_url:
+            return {"ok": False, "error": "NEWAPI_REDIS_URL 未配置，无法写回业务 Redis"}
+
+        kv = RedisBackend(biz_url)
+        restored = 0
+        try:
+            for item in dump:
+                key = item.get("key")
+                val = item.get("value")
+                if not key or val is None:
+                    continue
+                # 原 TTL 未记录，回写时给一个保守值（24h），避免永久驻留
+                await kv.set(key, str(val), 86400)
+                restored += 1
+        finally:
+            await kv.close()
+        return {"ok": restored > 0, "restored": restored}
 
     return {"ok": False, "error": f"动作 {tool_name} 未定义回滚实现"}
 
@@ -250,10 +291,23 @@ async def manual_rollback(incident_id: str) -> dict[str, Any]:
 
 
 def _action_to_tool(action_type: str) -> str | None:
-    return {
+    """action_type → 可执行回滚的工具名。
+
+    注意：nodes 写入 remediation_actions.action_type 的是**工具名**
+    （如 newapi_disable_channel），而不是语义名。同时兼容历史数据里的语义名，
+    否则 manual_rollback 会全部匹配不上，一键回滚变成"没有可回滚工具"。
+    """
+    mapping = {
+        # 工具名（当前实际写入值）
+        "newapi_disable_channel": "newapi_disable_channel",
+        "newapi_restore_channel": "newapi_restore_channel",
+        "newapi_test_channel": "newapi_test_channel",
+        "purge_archive_logs": "purge_archive_logs",
+        "purge_cache_keys": "purge_cache_keys",
+        "restart_container": "restart_container",
+        # 语义名（历史 / 策略层动作语义，兼容用）
         "disable_channel": "newapi_disable_channel",
         "restore_channel": "newapi_restore_channel",
         "test_channel": "newapi_test_channel",
-        "purge_archive_logs": "purge_archive_logs",
-        "purge_cache_keys": "purge_cache_keys",
-    }.get(action_type)
+    }
+    return mapping.get(action_type)

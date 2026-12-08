@@ -89,14 +89,25 @@ def _cosine(a: list[float], b: list[float]) -> float:
 
 # ══════════════════ 候选召回 ══════════════════
 async def _lexical_candidates(query: str, pool: int) -> list[tuple[str, float]]:
-    """全文召回。PG 走 tsvector + ts_rank；SQLite 走 LIKE 计数打分。"""
+    """全文召回。
+
+    PostgreSQL 的 `simple` 配置对中文**不分词**（整句当一个 token），
+    因此纯中文提问在 tsquery 下几乎永远命不中。这里做两路合并：
+      1) tsvector 全文（对英文错误码、OOMKilled、context deadline exceeded 有效）
+      2) 中文 2-gram + LIKE 兜底（对"渠道被自动禁用"这类中文短语有效）
+    SQLite 分支同样走 2-gram 打分。
+    """
     codes = CODE_RE.findall(query)
+    bigrams = _cjk_bigrams(query)
+
     async with session_scope() as session:
         if not settings.use_sqlite:
-            sql = text(
+            scores: dict[str, float] = {}
+
+            # ── 路线 1：tsvector（英文/错误码精确匹配）──
+            sql_ts = text(
                 """
-                SELECT c.id,
-                       ts_rank(c.tsv, plainto_tsquery('simple', :q)) AS score
+                SELECT c.id, ts_rank(c.tsv, plainto_tsquery('simple', :q)) AS score
                 FROM rag_chunks c
                 WHERE c.tsv @@ plainto_tsquery('simple', :q)
                    OR c.error_codes && :codes
@@ -107,17 +118,61 @@ async def _lexical_candidates(query: str, pool: int) -> list[tuple[str, float]]:
             try:
                 rows = (
                     await session.execute(
-                        sql, {"q": query, "codes": codes or [""], "pool": pool}
+                        sql_ts, {"q": query, "codes": codes or [""], "pool": pool}
                     )
                 ).all()
+                for cid, sc in rows:
+                    scores[str(cid)] = max(scores.get(str(cid), 0.0), float(sc or 0))
             except Exception as exc:  # noqa: BLE001 - 首次入库前 tsv 可能为空
                 log.warning("pg fulltext failed: %s", exc)
-                return []
-            return [(str(r[0]), float(r[1] or 0)) for r in rows]
 
-        # SQLite：用关键词命中数做粗糙 BM25 替代
+            # ── 路线 2：中文 2-gram 兜底（tsvector 对中文无效）──
+            if bigrams:
+                # 用 generate_series + strpos 逐 gram 统计命中数，
+                # 避免 unnest(:grams) 与 ILIKE ANY 在不同驱动下的数组绑定差异。
+                sql_gram = text(
+                    """
+                    SELECT c.id,
+                           (length(lower(c.content)) - length(
+                               replace(lower(c.content), :probe, '')
+                           )) AS hit
+                    FROM rag_chunks c
+                    WHERE c.content ILIKE :pat
+                    LIMIT :pool
+                    """
+                )
+                for g in bigrams[:6]:  # 取前 6 个 gram，控制查询成本
+                    try:
+                        rows = (
+                            await session.execute(
+                                sql_gram,
+                                {
+                                    "probe": g.lower(),
+                                    "pat": f"%{g}%",
+                                    "pool": pool,
+                                },
+                            )
+                        ).all()
+                        for cid, hit in rows:
+                            # hit = 该 gram 出现次数 × gram 长度
+                            occ = float(hit or 0) / max(1, len(g))
+                            if occ <= 0:
+                                continue
+                            scores[str(cid)] = max(
+                                scores.get(str(cid), 0.0), occ / len(bigrams)
+                            )
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("pg bigram fallback failed (%s): %s", g, exc)
+
+            if not scores:
+                return []
+            ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)[:pool]
+            return ranked
+
+        # ── SQLite：2-gram + 关键词计数 ──
         terms = [t for t in re.split(r"\s+", query.strip()) if len(t) >= 2][:8]
-        if not terms:
+        grams = bigrams or terms
+        if not grams:
             return []
         stmt = select(RagChunk.id, RagChunk.content, RagChunk.error_codes).limit(pool * 4)
         rows = (await session.execute(stmt)).all()
@@ -125,13 +180,37 @@ async def _lexical_candidates(query: str, pool: int) -> list[tuple[str, float]]:
     scored: list[tuple[str, float]] = []
     for cid, content, ecodes in rows:
         low = (content or "").lower()
-        score = sum(low.count(t.lower()) for t in terms)
+        score = sum(low.count(g.lower()) for g in grams)
+        score += sum(low.count(t.lower()) for t in terms) * 0.5
         if codes and set(codes) & set(ecodes or []):
             score += 5.0  # 精确错误码加权
         if score > 0:
             scored.append((str(cid), float(score)))
     scored.sort(key=lambda x: x[1], reverse=True)
     return scored[:pool]
+
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+
+
+def _cjk_bigrams(text: str) -> list[str]:
+    """抽取中文连续段的 2-gram（去重、保序）。
+
+    `simple` 分词器对中文整句当一个 token，tsquery 完全失效；
+    2-gram 能在不改 PG 扩展的前提下恢复中文召回。
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for seg in _CJK_RE.findall(text):
+        if len(seg) == 1:
+            grams = [seg]
+        else:
+            grams = [seg[i : i + 2] for i in range(len(seg) - 1)]
+        for g in grams:
+            if g not in seen:
+                seen.add(g)
+                out.append(g)
+    return out[:20]
 
 
 async def _vector_candidates(query: str, pool: int) -> list[tuple[str, float]]:

@@ -54,6 +54,8 @@ class Settings(BaseSettings):
     newapi_admin_token: str = Field(default="", alias="NEWAPI_ADMIN_TOKEN")
     newapi_container: str = Field(default="new-api", alias="NEWAPI_CONTAINER")
     newapi_query_timeout: float = Field(default=8.0, alias="NEWAPI_QUERY_TIMEOUT")
+    # 渠道写操作通道：api（默认，走管理接口，库可只读）/ db（需写权限）
+    newapi_write_mode: str = Field(default="api", alias="NEWAPI_WRITE_MODE")
 
     # ── LLM ──
     llm_base_url: str = Field(default="https://api.openai.com/v1", alias="LLM_BASE_URL")

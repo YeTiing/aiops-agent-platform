@@ -78,6 +78,87 @@ def _models_of(raw: str | None) -> list[str]:
     return [m.strip() for m in (raw or "").split(",") if m.strip()]
 
 
+# ═══════════════ 写操作通道选择 ═══════════════
+def _write_model() -> str:
+    """决定渠道写操作走哪条路。
+
+    - `api`（默认）：走 NEWAPI_API_BASE 的管理接口，NEWAPI_DB_URL 可以配**只读**账号。
+      这是文档 1.2「只读库 + Exporter 零侵入」的正确落地方式。
+    - `db`：直接 UPDATE 业务库，需要写权限。仅在没有管理 API 权限时使用。
+
+    此前的实现只走 db，与"只读账号"设计直接冲突 ——
+    按文档配只读账号后，L1 自动摘除会在执行时报权限不足。
+    """
+    mode = (getattr(settings, "newapi_write_mode", "api") or "api").lower()
+    if mode == "db":
+        return "db"
+    if settings.newapi_api_base and settings.newapi_admin_token:
+        return "api"
+    log.warning(
+        "newapi_write_mode=api 但 NEWAPI_API_BASE / NEWAPI_ADMIN_TOKEN 未配置，回退直连库写入"
+    )
+    return "db"
+
+
+async def _api_update_channel(
+    channel_id: int, status: int, weight: int | None = None
+) -> dict[str, Any]:
+    """通过 New API 管理接口更新渠道（PUT /api/channel/）。
+
+    管理接口是**覆盖式**更新：必须先 GET 现有对象再整体 PUT，
+    否则未提供的字段会被清空 —— 这是最容易踩的坑。
+    """
+    import httpx
+
+    base = settings.newapi_api_base.rstrip("/")
+    headers = {
+        "Authorization": f"Bearer {settings.newapi_admin_token}",
+        "Content-Type": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=httpx.Timeout(20)) as client:
+        r = await client.get(f"{base}/api/channel/{channel_id}", headers=headers)
+        if r.status_code != 200:
+            raise ToolError(
+                "newapi_api_failed",
+                f"读取渠道 {channel_id} 失败: HTTP {r.status_code} {r.text[:200]}",
+            )
+        body = r.json()
+        ch = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(ch, dict):
+            # 部分版本返回 {success, data: {channel: {...}}}
+            if isinstance(body, dict) and isinstance(body.get("data"), dict):
+                ch = body["data"].get("channel")
+        if not isinstance(ch, dict):
+            raise ToolError("newapi_api_failed", f"渠道 {channel_id} 返回结构异常")
+
+        payload = {**ch, "status": status}
+        if weight is not None:
+            payload["weight"] = weight
+        # New API 的 PUT 不接受这些只读/统计字段
+        for k in (
+            "id",
+            "used_quota",
+            "response_time",
+            "test_time",
+            "balance",
+            "balance_updated_time",
+            "created_time",
+        ):
+            payload.pop(k, None)
+
+        r2 = await client.put(f"{base}/api/channel/", headers=headers, json=payload)
+        if r2.status_code != 200:
+            raise ToolError(
+                "newapi_api_failed",
+                f"更新渠道 {channel_id} 失败: HTTP {r2.status_code} {r2.text[:200]}",
+            )
+        resp = r2.json() if r2.content else {}
+        if isinstance(resp, dict) and resp.get("success") is False:
+            raise ToolError("newapi_api_failed", f"更新被拒绝: {resp.get('message')}")
+    return {"channel_id": channel_id, "status": status, "via": "api"}
+
+
+
 # ═══════════════ L0: 渠道错误聚合 ═══════════════
 @tool(
     "newapi_query_channel_errors",
@@ -316,6 +397,17 @@ async def newapi_disable_channel(
             "target_status": STATUS_MANUAL_DISABLED,
         }
 
+    # 优先走管理接口：这样 NEWAPI_DB_URL 可以是只读账号（符合零侵入设计）
+    if _write_model() == "api":
+        res = await _api_update_channel(channel_id, STATUS_MANUAL_DISABLED)
+        return {
+            "summary": f"渠道 {channel_id} 已置为手动禁用（status=2，经管理 API），原因：{reason or '未说明'}",
+            "channel_id": channel_id,
+            "status": STATUS_MANUAL_DISABLED,
+            "applied": True,
+            "via": res.get("via"),
+        }
+
     engine = _get_engine()
     try:
         async with engine.begin() as conn:
@@ -335,6 +427,7 @@ async def newapi_disable_channel(
         "channel_id": channel_id,
         "status": STATUS_MANUAL_DISABLED,
         "applied": True,
+        "via": "db",
     }
 
 
@@ -366,6 +459,16 @@ async def newapi_restore_channel(
             "channel_id": channel_id,
         }
 
+    if _write_model() == "api":
+        res = await _api_update_channel(channel_id, STATUS_ENABLED, weight)
+        return {
+            "summary": f"渠道 {channel_id} 已恢复启用（status=1，经管理 API）",
+            "channel_id": channel_id,
+            "status": STATUS_ENABLED,
+            "applied": True,
+            "via": res.get("via"),
+        }
+
     sql = "UPDATE channels SET status = :status"
     params: dict[str, Any] = {"status": STATUS_ENABLED, "cid": channel_id}
     if weight is not None:
@@ -389,6 +492,7 @@ async def newapi_restore_channel(
         "channel_id": channel_id,
         "status": STATUS_ENABLED,
         "applied": True,
+        "via": "db",
     }
 
 
@@ -543,14 +647,21 @@ async def purge_archive_logs(
     semantics="destructive",
 )
 async def purge_cache_keys(pattern: str, max_keys: int = 100) -> dict[str, Any]:
-    from app.redis_client import get_kv
+    """清理缓存 Key。
 
-    # 只允许清理本项目管理的缓存前缀，防止误删业务 key
+    重要边界：默认清理的是 **New API 业务侧 Redis**（NEWAPI_REDIS_URL），
+    不是 AIOps 自己的 Redis —— 后者只存告警去重锁与冷却锁，
+    清它对排障毫无意义，而且会误删正在生效的防风暴状态。
+
+    未配置 NEWAPI_REDIS_URL 时显式拒绝，不静默降级到本平台 Redis。
+    """
+    import os
+
+    from app.redis_client import KVBackend, MemoryBackend, RedisBackend
+
     allowed_prefixes = tuple(
         p.strip()
-        for p in os.getenv(
-            "AIOPS_CACHE_PURGE_PREFIXES", "cache:,aiops:,tmp:"
-        ).split(",")
+        for p in os.getenv("AIOPS_CACHE_PURGE_PREFIXES", "cache:,tmp:,new-api:").split(",")
         if p.strip()
     )
     if allowed_prefixes and not pattern.startswith(allowed_prefixes):
@@ -559,36 +670,44 @@ async def purge_cache_keys(pattern: str, max_keys: int = 100) -> dict[str, Any]:
             f"pattern {pattern} 不在允许前缀内（{', '.join(allowed_prefixes)}）",
         )
 
-    kv = get_kv()
-    # 内存后端不支持 SCAN；生产 Redis 才有 keys()
-    keys_fn = getattr(kv, "scan_keys", None)
-    if keys_fn is None:
+    biz_url = os.getenv("NEWAPI_REDIS_URL", "").strip()
+    if not biz_url:
+        raise ToolError(
+            "newapi_redis_not_configured",
+            "NEWAPI_REDIS_URL 未配置。缓存清理只针对业务侧 Redis，"
+            "不会动 AIOps 自身的去重/冷却锁（那会导致防风暴状态丢失）。",
+        )
+
+    kv: KVBackend = RedisBackend(biz_url)
+    try:
+        keys = await kv.scan_keys(pattern, max_keys)
+        if not keys:
+            return {"summary": f"业务 Redis 无匹配 Key: {pattern}", "count": 0}
+
+        if not settings.execution_allowed:
+            return {
+                "summary": f"[DRY-RUN] 本应清理 {len(keys)} 个业务 Key",
+                "dry_run": True,
+                "keys": keys,
+            }
+
+        # destructive：先存档再删，回滚靠 REWRITE
+        dumped = []
+        for k in keys:
+            raw = await kv.get(k)
+            if raw is not None:
+                dumped.append({"key": k, "value": raw})
+        for k in keys:
+            await kv.delete(k)
+
         return {
-            "summary": f"[dev] 内存后端不支持按模式清理 {pattern}",
-            "skipped": True,
-            "pattern": pattern,
+            "summary": f"清理业务 Redis {len(keys)} 个 Key（已存档可回滚）",
+            "count": len(keys),
+            "mode": "dump",
+            "dump": dumped,
         }
-    keys = await keys_fn(pattern, max_keys)
-    if not keys:
-        return {"summary": f"无匹配 Key: {pattern}", "count": 0}
-
-    if not settings.execution_allowed:
-        return {"summary": f"[DRY-RUN] 本应清理 {len(keys)} 个 Key", "dry_run": True, "keys": keys}
-
-    dumped = []
-    for k in keys:
-        raw = await kv.get(k)
-        if raw is not None:
-            dumped.append({"key": k, "value": raw})
-    for k in keys:
-        await kv.delete(k)
-
-    return {
-        "summary": f"清理 {len(keys)} 个 Key（已存档可回滚）",
-        "count": len(keys),
-        "mode": "dump",
-        "dump": dumped,
-    }
+    finally:
+        await kv.close()
 
 
 import os  # noqa: E402  (放末尾避免与函数内局部 import 混淆)

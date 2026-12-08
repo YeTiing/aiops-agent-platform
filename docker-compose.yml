@@ -246,6 +246,14 @@ services:
     volumes:
       - ./knowledge:/app/knowledge:ro
       - ./data:/app/data
+      # Docker socket：供 fetch_container_logs / restart_container 使用。
+      # 注意安全边界：挂 socket 等于给了容器宿主 root 级 Docker 控制权，
+      # 因此这里只挂 socket 而不挂 /var/lib/docker；生产建议改成
+      # docker-socket-proxy（只放行 logs/inspect/restart 三类接口）。
+      - /var/run/docker.sock:/var/run/docker.sock
+    # 让容器内非 root 用户能访问 docker.sock（GID 随宿主机而变，可由 .env 覆盖）
+    group_add:
+      - "${DOCKER_SOCK_GID:-0}"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=3)"]
       interval: 20s

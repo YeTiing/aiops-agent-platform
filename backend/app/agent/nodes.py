@@ -679,6 +679,25 @@ async def _execute_plan(state: IncidentState, approved_by: str | None) -> dict[s
     res = await invoke_tool(tool_name, args)
     await record_audit(incident_id, 100, res)
 
+    # destructive 动作的真实回滚点要在**执行后**才知道：
+    # purge_archive_logs 的 quarantine_dir、purge_cache_keys 的 dump 存档
+    # 都是工具返回值，不在执行前快照里。不回写的话人工回滚拿不到这些信息，
+    # 等于回滚不可用（表现为"隔离区不存在，无法搬回"）。
+    if res.ok and isinstance(res.data, dict):
+        extra = {
+            k: res.data[k]
+            for k in ("quarantine_dir", "dump", "count", "mode")
+            if k in res.data
+        }
+        if extra:
+            merged = dict(snapshot or {})
+            payload = merged.get("payload")
+            if isinstance(payload, dict):
+                merged["payload"] = {**payload, **extra}
+            else:
+                merged = {"mode": "snapshot", "payload": {**merged, **extra}}
+            snapshot = merged
+
     action_row = await record_action(
         incident_id=incident_id,
         action_type=action.get("tool", "unknown"),

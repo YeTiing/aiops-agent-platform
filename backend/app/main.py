@@ -25,6 +25,40 @@ logging.basicConfig(
 log = logging.getLogger("aiops")
 
 
+def _check_token_consistency() -> None:
+    """启动自检：Alertmanager 的 webhook token 是否与 API token 一致。
+
+    不一致的表现是 Alertmanager 持续 403，但两边日志都不明显
+    （后端只说"auth failed"，AM 只说"webhook returned 403"）。
+    这里在启动时直接点名，并给出修复命令。
+    """
+    import os
+    from pathlib import Path
+
+    candidates = [
+        Path("/etc/alertmanager/secrets/aiops_token"),  # 容器内挂载路径
+        Path(__file__).resolve().parents[2] / "deploy/alertmanager/secrets/aiops_token",
+    ]
+    for p in candidates:
+        try:
+            if not p.is_file():
+                continue
+            token = p.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if token == settings.api_token:
+            log.info("alertmanager token 与 AIOPS_API_TOKEN 一致")
+            return
+        log.error(
+            "配置漂移：%s 里的 token 与 AIOPS_API_TOKEN 不一致，"
+            "Alertmanager 推送的告警会被 403 拒收。"
+            "修复：把 .env 的 AIOPS_API_TOKEN 值写入该文件后重启 alertmanager。",
+            p,
+        )
+        return
+    log.warning("未找到 alertmanager token 文件（%s）", os.pathsep.join(str(c) for c in candidates))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     from app.agent.graph import close_checkpointer, init_checkpointer
@@ -36,6 +70,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     load_all_tools()
     log.info("registered %d tools", len(REGISTRY.all()))
+
+    # Alertmanager 的 webhook token 必须与 API token 一致，
+    # 否则它推送的告警会被后端 403 拒收（配置漂移极易发生，故启动时自检）。
+    _check_token_consistency()
 
     await init_db()
     await init_checkpointer()

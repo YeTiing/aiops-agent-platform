@@ -1,0 +1,307 @@
+"""混合检索：BM25/全文 + 向量 → RRF 融合 → Rerank → Top-K。
+
+对应文档 7 节检索链路：
+- BM25（PG tsvector / SQLite LIKE 降级）精准匹配 OOMKilled、524、context deadline exceeded
+- 向量语义检索覆盖"描述现象但不知道叫什么"的场景
+- RRF 融合，k=60
+- Rerank 取 Top-5，低于阈值显式拒答并给出原因
+
+dev 模式（SQLite）下全文检索退化为 LIKE 打分，向量用 JSON 列 + numpy 余弦，
+保证无需 pgvector 也能跑通同一套接口。
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from sqlalchemy import select, text
+
+from app.config import settings
+from app.db import session_scope
+from app.models.orm import RagChunk, RagDocument
+from app.rag.embedder import embed_query, embed_texts, rerank
+
+log = logging.getLogger(__name__)
+
+CODE_RE = re.compile(r"\b(?:4\d{2}|5\d{2})\b")
+
+
+@dataclass
+class Hit:
+    chunk_id: str
+    document_id: str
+    title: str
+    source_path: str
+    heading_path: str
+    content: str
+    category: str
+    service: str
+    error_codes: list[str]
+    bm25_rank: int | None = None
+    vec_rank: int | None = None
+    rrf_score: float = 0.0
+    rerank_score: float = 0.0
+    score: float = 0.0
+    rejected: bool = False
+
+    @property
+    def citation(self) -> str:
+        """文档 7 节要求：[来源: 文档名#章节]"""
+        title = self.title or self.source_path
+        section = self.heading_path.split(" / ")[-1] if self.heading_path else ""
+        return f"{title}#{section}" if section else title
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "chunk_id": self.chunk_id,
+            "citation": self.citation,
+            "title": self.title,
+            "heading_path": self.heading_path,
+            "category": self.category,
+            "service": self.service,
+            "content": self.content,
+            "error_codes": self.error_codes,
+            "bm25_rank": self.bm25_rank,
+            "vec_rank": self.vec_rank,
+            "rrf_score": round(self.rrf_score, 6),
+            "rerank_score": round(self.rerank_score, 4),
+            "score": round(self.score, 4),
+            "rejected": self.rejected,
+        }
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0 or nb == 0:
+        return 0.0
+    return dot / (na * nb)
+
+
+# ══════════════════ 候选召回 ══════════════════
+async def _lexical_candidates(query: str, pool: int) -> list[tuple[str, float]]:
+    """全文召回。PG 走 tsvector + ts_rank；SQLite 走 LIKE 计数打分。"""
+    codes = CODE_RE.findall(query)
+    async with session_scope() as session:
+        if not settings.use_sqlite:
+            sql = text(
+                """
+                SELECT c.id,
+                       ts_rank(c.tsv, plainto_tsquery('simple', :q)) AS score
+                FROM rag_chunks c
+                WHERE c.tsv @@ plainto_tsquery('simple', :q)
+                   OR c.error_codes && :codes
+                ORDER BY score DESC
+                LIMIT :pool
+                """
+            )
+            try:
+                rows = (
+                    await session.execute(
+                        sql, {"q": query, "codes": codes or [""], "pool": pool}
+                    )
+                ).all()
+            except Exception as exc:  # noqa: BLE001 - 首次入库前 tsv 可能为空
+                log.warning("pg fulltext failed: %s", exc)
+                return []
+            return [(str(r[0]), float(r[1] or 0)) for r in rows]
+
+        # SQLite：用关键词命中数做粗糙 BM25 替代
+        terms = [t for t in re.split(r"\s+", query.strip()) if len(t) >= 2][:8]
+        if not terms:
+            return []
+        stmt = select(RagChunk.id, RagChunk.content, RagChunk.error_codes).limit(pool * 4)
+        rows = (await session.execute(stmt)).all()
+
+    scored: list[tuple[str, float]] = []
+    for cid, content, ecodes in rows:
+        low = (content or "").lower()
+        score = sum(low.count(t.lower()) for t in terms)
+        if codes and set(codes) & set(ecodes or []):
+            score += 5.0  # 精确错误码加权
+        if score > 0:
+            scored.append((str(cid), float(score)))
+    scored.sort(key=lambda x: x[1], reverse=True)
+    return scored[:pool]
+
+
+async def _vector_candidates(query: str, pool: int) -> list[tuple[str, float]]:
+    """向量召回。PG 用 pgvector <=>；SQLite 在进程内算余弦。"""
+    qvec = await embed_query(query)
+
+    async with session_scope() as session:
+        if not settings.use_sqlite:
+            sql = text(
+                """
+                SELECT id, 1 - (embedding <=> CAST(:vec AS vector)) AS score
+                FROM rag_chunks
+                WHERE embedding IS NOT NULL
+                ORDER BY embedding <=> CAST(:vec AS vector)
+                LIMIT :pool
+                """
+            )
+            vec_literal = "[" + ",".join(f"{v:.8f}" for v in qvec) + "]"
+            try:
+                rows = (
+                    await session.execute(sql, {"vec": vec_literal, "pool": pool})
+                ).all()
+            except Exception as exc:  # noqa: BLE001 - 未装 pgvector 时降级
+                log.warning("pgvector query failed (%s), falling back to in-process", exc)
+                rows = None
+            if rows is not None:
+                return [(str(r[0]), float(r[1] or 0)) for r in rows]
+
+        stmt = select(RagChunk.id, RagChunk.embedding)
+        rows = (await session.execute(stmt)).all()
+
+    scored = [
+        (str(cid), _cosine(qvec, vec or []))
+        for cid, vec in rows
+        if vec
+    ]
+    scored.sort(key=lambda x: x[1], reverse=True)
+    return scored[:pool]
+
+
+# ══════════════════ RRF 融合 ══════════════════
+def rrf_fuse(
+    lexical: list[tuple[str, float]],
+    vector: list[tuple[str, float]],
+    k: int = 60,
+) -> dict[str, float]:
+    """Reciprocal Rank Fusion。"""
+    scores: dict[str, float] = {}
+    for rank, (cid, _) in enumerate(lexical, start=1):
+        scores[cid] = scores.get(cid, 0.0) + 1.0 / (k + rank)
+    for rank, (cid, _) in enumerate(vector, start=1):
+        scores[cid] = scores.get(cid, 0.0) + 1.0 / (k + rank)
+    return scores
+
+
+# ══════════════════ 主入口 ══════════════════
+async def retrieve(
+    query: str,
+    top_k: int | None = None,
+    *,
+    category: str | None = None,
+) -> list[dict[str, Any]]:
+    """混合检索主入口。返回 Top-K 带引用与拒答标记的结果。
+
+    拒答规则（ANALYSIS B5）：rerank < RAG_REJECT_SCORE 且 全文无命中 → rejected=True。
+    """
+    top_k = top_k or settings.rag_top_k
+    pool = settings.rag_candidate_pool
+    query = query.strip()
+    if not query:
+        return []
+
+    lexical, vector = await _gather_candidates(query, pool)
+    fused = rrf_fuse(lexical, vector, settings.rag_rrf_k)
+    if not fused:
+        return []
+
+    lex_rank = {cid: i for i, (cid, _) in enumerate(lexical, start=1)}
+    vec_rank = {cid: i for i, (cid, _) in enumerate(vector, start=1)}
+
+    # 取融合后的前 pool 条做 rerank（控制成本）
+    ordered = sorted(fused.items(), key=lambda x: x[1], reverse=True)[:pool]
+    ids = [cid for cid, _ in ordered]
+    hits = await _load_hits(ids, category)
+    if not hits:
+        return []
+
+    reranked = await rerank(query, [h.content for h in hits], top_n=top_k)
+
+    out: list[Hit] = []
+    for idx, score in reranked:
+        if idx >= len(hits):
+            continue
+        h = hits[idx]
+        h.rerank_score = score
+        h.bm25_rank = lex_rank.get(h.chunk_id)
+        h.vec_rank = vec_rank.get(h.chunk_id)
+        h.rrf_score = fused.get(h.chunk_id, 0.0)
+        # 最终分：rerank 为主（0.75），RRF 兜底（0.25，归一化到 0..1）
+        max_rrf = max(fused.values()) or 1.0
+        h.score = round(score * 0.75 + (h.rrf_score / max_rrf) * 0.25, 4)
+        out.append(h)
+
+    if not out:
+        return []
+
+    # 拒答判定：最高分过低 且 全文无命中
+    top = out[0]
+    lex_hit = lex_rank.get(top.chunk_id) is not None
+    if top.rerank_score < settings.rag_reject_score and not lex_hit:
+        for h in out:
+            h.rejected = True
+        log.info(
+            "rag reject: top rerank=%.3f < %.2f and no lexical hit",
+            top.rerank_score,
+            settings.rag_reject_score,
+        )
+
+    return [h.as_dict() for h in out]
+
+
+async def _gather_candidates(
+    query: str, pool: int
+) -> tuple[list[tuple[str, float]], list[tuple[str, float]]]:
+    try:
+        lexical = await _lexical_candidates(query, pool)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("lexical recall failed: %s", exc)
+        lexical = []
+    try:
+        vector = await _vector_candidates(query, pool)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("vector recall failed: %s", exc)
+        vector = []
+    return lexical, vector
+
+
+async def _load_hits(ids: list[str], category: str | None) -> list[Hit]:
+    if not ids:
+        return []
+    async with session_scope() as session:
+        stmt = (
+            select(
+                RagChunk.id,
+                RagChunk.document_id,
+                RagChunk.heading_path,
+                RagChunk.content,
+                RagChunk.error_codes,
+                RagDocument.title,
+                RagDocument.source_path,
+                RagDocument.category,
+                RagDocument.service,
+            )
+            .join(RagDocument, RagDocument.id == RagChunk.document_id)
+            .where(RagChunk.id.in_(ids))
+        )
+        rows = (await session.execute(stmt)).all()
+
+    by_id: dict[str, Hit] = {}
+    for r in rows:
+        cat = str(r[7] or "general")
+        if category and cat != category:
+            continue
+        by_id[str(r[0])] = Hit(
+            chunk_id=str(r[0]),
+            document_id=str(r[1]),
+            title=str(r[5] or ""),
+            source_path=str(r[6] or ""),
+            heading_path=str(r[2] or ""),
+            content=str(r[3] or ""),
+            category=cat,
+            service=str(r[8] or ""),
+            error_codes=list(r[4] or []),
+        )
+    return [by_id[i] for i in ids if i in by_id]

@@ -1,0 +1,43 @@
+# ══════════════════ AIOps 平台后端依赖 ══════════════════
+# Python 3.11+ 建议 3.12；本机 3.13 亦可
+
+# ── Web 框架 ──
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+sse-starlette==2.2.1
+
+# ── 配置与校验 ──
+pydantic==2.10.6
+pydantic-settings==2.7.1
+email-validator==2.2.0
+
+# ── 数据库 ──
+SQLAlchemy[asyncio]==2.0.36
+asyncpg==0.30.0
+aiosqlite==0.20.0
+aiomysql==0.2.0
+PyMySQL==1.1.1
+greenlet==3.1.1
+alembic==1.14.0
+
+# ── 缓存 ──
+redis==5.2.1
+
+# ── Agent 编排 ──
+langgraph==0.2.60
+langgraph-checkpoint==2.0.9
+langgraph-checkpoint-postgres==2.0.8
+langgraph-checkpoint-sqlite==2.0.1
+langchain-core==0.3.28
+psycopg[binary]==3.2.3
+psycopg-pool==3.2.4
+
+# ── HTTP / 监控 ──
+httpx==0.28.1
+prometheus-client==0.21.0
+
+# ── 测试 ──
+pytest==8.3.4
+pytest-asyncio==0.25.0
+anyio==4.7.0

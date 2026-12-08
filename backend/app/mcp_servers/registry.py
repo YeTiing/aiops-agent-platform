@@ -190,10 +190,23 @@ def _truncate_data(data: Any, limit: int = 6000) -> Any:
 
 
 async def invoke_tool(
-    name: str, args: dict[str, Any], *, step_no: int = 0
+    name: str, args: dict[str, Any] | None = None, *, step_no: int = 0
 ) -> ToolResult:
     """统一调用入口：超时、异常兜底、结果摘要与哈希（供审计）。"""
-    spec = REGISTRY.require(name)
+    args = args or {}
+    spec = REGISTRY.get(name)
+    if spec is None:
+        # 未注册工具返回结构化错误，不抛异常：诊断阶段模型可能瞎编工具名，
+        # 抛异常会打断整条 ReAct 循环。
+        return ToolResult(
+            tool_name=name,
+            risk_level="L0",
+            ok=False,
+            data=None,
+            summary=f"未注册的工具: {name}",
+            duration_ms=0,
+            error=f"tool_not_found: 未注册的工具: {name}",
+        )
     started = time.perf_counter()
     try:
         async with asyncio.timeout(spec.effective_timeout):

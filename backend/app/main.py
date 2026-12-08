@@ -15,7 +15,7 @@ from typing import Any, AsyncIterator
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import approvals, chat, incidents, metrics_api, webhook
+from app.api import approvals, chat, incidents, lark, metrics_api, webhook
 from app.config import settings
 
 logging.basicConfig(
@@ -150,6 +150,7 @@ app.include_router(chat.router)
 app.include_router(approvals.router)
 app.include_router(incidents.router)
 app.include_router(metrics_api.router)
+app.include_router(lark.router)
 
 
 @app.get("/healthz")

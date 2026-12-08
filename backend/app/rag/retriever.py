@@ -23,7 +23,7 @@ from sqlalchemy import select, text
 from app.config import settings
 from app.db import session_scope
 from app.models.orm import RagChunk, RagDocument
-from app.rag.embedder import embed_query, embed_texts, rerank
+from app.rag.embedder import embed_query, rerank
 
 log = logging.getLogger(__name__)
 

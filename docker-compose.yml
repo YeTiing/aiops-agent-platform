@@ -161,7 +161,10 @@ services:
     volumes:
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
-      - /:/host/root:ro,rslave
+      # 注意：不能加 rslave —— Docker Desktop(Windows) 不支持共享挂载传播，
+      # 会报 "path / is mounted on / but it is not a shared or slave mount" 导致容器起不来。
+      # node-exporter 不需要挂载传播，普通 ro 挂载在 Linux 上同样工作。
+      - /:/host/root:ro
     ports:
       - "${NODE_EXPORTER_PORT:-19100}:9100"
     pid: host

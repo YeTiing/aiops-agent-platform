@@ -202,23 +202,28 @@ groups:
     rules:
       - alert: HostDiskCritical
         expr: |
-          (
-            1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs"}
-              / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs"}
+          max by (instance, device) (
+            1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|fuse|fuseblk"}
+              / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|fuse|fuseblk"}
           ) > 0.85
+          and on (instance, device)
+          max by (instance, device) (
+            node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|fuse|fuseblk"}
+          ) > 0
         for: 5m
         labels:
           severity: critical
           layer: infra
           category: disk
         annotations:
-          summary: "磁盘 {{ $labels.mountpoint }} 使用率 {{ $value | humanizePercentage }}"
+          summary: "磁盘 {{ $labels.device }} 使用率 {{ $value | humanizePercentage }}"
           description: "日志打满是最常见的线上事故来源；L1 允许清理 >30 天非核心归档日志（走隔离区）。"
           runbook: "linux_network/disk_full.md"
 
       - alert: HostMemoryCritical
         expr: |
           (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 0.85
+          and node_memory_MemTotal_bytes > 0
         for: 5m
         labels:
           severity: critical
@@ -226,6 +231,7 @@ groups:
           category: memory
         annotations:
           summary: "内存使用率 {{ $value | humanizePercentage }}"
+          description: "判读用 MemAvailable 而非 MemFree，后者会把 buff/cache 误算成已用。"
           runbook: "linux_network/memory_oom.md"
 
       - alert: HostFileDescriptorExhausted

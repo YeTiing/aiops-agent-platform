@@ -75,6 +75,25 @@ def build_approval_card(payload: dict[str, Any]) -> dict[str, Any]:
                 "content": f"**证据链**：\n{payload.get('evidence_digest') or '（无）'}",
             },
         },
+        # 审批按钮：value 里带 incident_id + decision，回调端据此走
+        # /api/v1/lark/callback（需校验签名），再内部调用审批逻辑。
+        {
+            "tag": "action",
+            "actions": [
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "批准执行"},
+                    "type": "primary",
+                    "value": {"incident_id": incident_id, "decision": "approve"},
+                },
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "拒绝"},
+                    "type": "danger",
+                    "value": {"incident_id": incident_id, "decision": "reject"},
+                },
+            ],
+        },
         {
             "tag": "note",
             "elements": [
@@ -82,7 +101,7 @@ def build_approval_card(payload: dict[str, Any]) -> dict[str, Any]:
                     "tag": "plain_text",
                     "content": (
                         f"{payload.get('timeout_minutes', 15)} 分钟内未审批将自动拒绝。"
-                        "请到控制台工单详情页执行审批。"
+                        "若按钮无响应，请到控制台工单详情页审批。"
                     ),
                 }
             ],

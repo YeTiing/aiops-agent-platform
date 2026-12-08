@@ -30,7 +30,7 @@ from app.agent.policy import decide, snapshot_tool_for, target_key_for
 from app.agent.state import IncidentState
 from app.config import settings
 from app.mcp_servers.registry import REGISTRY, invoke_tool
-from app.redis_client import release_remediate_cooldown, try_acquire_remediate_cooldown
+from app.redis_client import try_acquire_remediate_cooldown
 from app.services.audit import record_action, record_audit, set_incident_fields
 
 log = logging.getLogger(__name__)

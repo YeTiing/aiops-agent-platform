@@ -1,6 +1,14 @@
 # 网关自身探活（把 URL 换成真实网关地址）
-- targets:
-    - https://your-newapi.example.com/api/status
-  labels:
-    instance: newapi-gateway
-    service: new-api
+#
+# ⚠️ 默认留空：占位域名（如 your-newapi.example.com）解析失败会让
+# probe_success=0，触发 NewAPIGatewayDown 并持续 firing，
+# 把真实告警淹没在噪声里。
+#
+# 启用方式：填好真实地址后，重启 prometheus 即可（file_sd 会自动重载）。
+# 示例：
+# - targets:
+#     - https://newapi.your-domain.com/api/status
+#   labels:
+#     instance: newapi-gateway
+#     service: new-api
+[]

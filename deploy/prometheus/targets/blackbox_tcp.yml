@@ -1,6 +1,12 @@
-# 上游模型域名 TCP/HTTP 探测（示例，按实际主力上游替换）
-- targets:
-    - https://api.openai.com/v1/models
-    - https://api.anthropic.com/v1/models
-  labels:
-    service: upstream
+# 上游模型域名探活
+#
+# ⚠️ 默认留空。注意：api.openai.com / api.anthropic.com 在国内网络下
+# 大概率探测失败（TCP 不通），会让 NewAPIUpstreamTCPFail 一直 firing，
+# 掩盖真实故障。请在确认网络可达后再启用，或换成你自己的上游节点。
+#
+# 启用示例：
+# - targets:
+#     - https://your-upstream.example.com/v1/models
+#   labels:
+#     service: upstream
+[]

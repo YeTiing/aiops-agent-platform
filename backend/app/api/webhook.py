@@ -14,11 +14,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
-from sqlalchemy import select
 
 from app.agent.graph import graph_config, init_checkpointer
 from app.api.deps import require_auth
-from app.api.metrics import ALERTS_RECEIVED, INCIDENTS_PENDING_APPROVAL, INCIDENTS_TOTAL
+from app.api.metrics import ALERTS_RECEIVED, INCIDENTS_TOTAL
 from app.db import session_scope
 from app.models.orm import Incident
 from app.models.schemas import AlertAccepted, AlertmanagerPayload

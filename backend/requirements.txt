@@ -36,6 +36,7 @@ psycopg-pool==3.2.4
 
 # ── HTTP / 监控 ──
 httpx==0.28.1
+PyYAML==6.0.2
 prometheus-client==0.21.0
 
 # ── 测试 ──

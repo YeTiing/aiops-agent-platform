@@ -1,4 +1,9 @@
-export const API_BASE = import.meta.env.VITE_API_BASE || ''
+export const API_BASE = (import.meta.env.VITE_API_BASE || '').replace(/\/+$/, '')
+
+export function apiUrl(path: string): string {
+  if (/^https?:\/\//.test(path)) return path
+  return `${API_BASE}${path.startsWith('/') ? path : '/' + path}`
+}
 
 const TOKEN_KEY = 'aiops_token'
 
@@ -45,12 +50,12 @@ async function handle<T>(resp: Response): Promise<T> {
 }
 
 export async function apiGet<T>(path: string): Promise<T> {
-  const resp = await fetch(path, { headers: headers() })
+  const resp = await fetch(apiUrl(path), { headers: headers() })
   return handle<T>(resp)
 }
 
 export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
-  const resp = await fetch(path, {
+  const resp = await fetch(apiUrl(path), {
     method: 'POST',
     headers: headers(),
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -61,6 +66,7 @@ export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
 // ══════════════ 类型 ══════════════
 export interface IncidentSummary {
   id: string
+  source?: string
   title: string
   severity: 'info' | 'warning' | 'critical' | 'fatal'
   status: string

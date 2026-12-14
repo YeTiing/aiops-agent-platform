@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { nextTick, ref } from 'vue'
-import { getToken, severityClass } from '../api/client'
+import { apiUrl, getToken, severityClass } from '../api/client'
 
 interface EventItem {
   event: string
@@ -80,7 +80,7 @@ async function send() {
   await scrollDown()
 
   try {
-    const resp = await fetch('/api/v1/chat/stream', {
+    const resp = await fetch(apiUrl('/api/v1/chat/stream'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

@@ -92,8 +92,16 @@ def build_graph(checkpointer: Any = None) -> Any:
         _route_after_approval,
         {"execute_and_verify_node": "execute_and_verify_node", "report_node": "report_node"},
     )
-    g.add_edge("auto_remediate_node", "verify_and_rollback_node")
-    g.add_edge("execute_and_verify_node", "verify_and_rollback_node")
+    g.add_conditional_edges(
+        "auto_remediate_node",
+        _route_after_execute,
+        {"verify_and_rollback_node": "verify_and_rollback_node", "report_node": "report_node"},
+    )
+    g.add_conditional_edges(
+        "execute_and_verify_node",
+        _route_after_execute,
+        {"verify_and_rollback_node": "verify_and_rollback_node", "report_node": "report_node"},
+    )
     g.add_edge("verify_and_rollback_node", "report_node")
     g.add_edge("report_node", END)
 

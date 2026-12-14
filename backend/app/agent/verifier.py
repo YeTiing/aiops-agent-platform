@@ -248,8 +248,6 @@ async def rollback_action(
                 "ok": False,
                 "error": "缺少 dump 存档，无法恢复被清理的 Key",
             }
-        import os
-
         from app.redis_client import RedisBackend
 
         biz_url = os.getenv("NEWAPI_REDIS_URL", "").strip()

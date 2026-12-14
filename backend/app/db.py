@@ -16,7 +16,8 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy.pool import StaticPool
+from sqlalchemy import event
+from sqlalchemy.pool import NullPool, StaticPool
 
 from app.config import settings
 
@@ -28,10 +29,12 @@ _session_factory: async_sessionmaker[AsyncSession] | None = None
 
 def _engine_kwargs() -> dict:
     if settings.use_sqlite:
-        # SQLite 单文件：用 StaticPool 让所有协程共享同一连接，避免 "database is locked"
+        # 仅 :memory: SQLite 使用 StaticPool；文件型 SQLite 使用 NullPool + WAL，
+        # 避免多协程并发事务共享同一 aiosqlite 连接触发 "SQL statements in progress"。
+        is_memory = ":memory:" in settings.dsn
         return {
             "connect_args": {"check_same_thread": False, "timeout": 30},
-            "poolclass": StaticPool,
+            "poolclass": StaticPool if is_memory else NullPool,
             "echo": False,
         }
     return {
@@ -47,6 +50,14 @@ def get_engine() -> AsyncEngine:
     global _engine
     if _engine is None:
         _engine = create_async_engine(settings.dsn, **_engine_kwargs())
+        if settings.use_sqlite and ":memory:" not in settings.dsn:
+            @event.listens_for(_engine.sync_engine, "connect")
+            def _set_sqlite_pragma(dbapi_conn, _conn_record) -> None:
+                cur = dbapi_conn.cursor()
+                cur.execute("PRAGMA journal_mode=WAL")
+                cur.execute("PRAGMA synchronous=NORMAL")
+                cur.execute("PRAGMA busy_timeout=30000")
+                cur.close()
         log.info("db engine created: %s", "sqlite" if settings.use_sqlite else "postgresql")
     return _engine
 

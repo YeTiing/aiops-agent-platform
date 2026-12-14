@@ -82,7 +82,7 @@ python -m venv .venv
 # → http://127.0.0.1:18000/docs
 ```
 
-跑测试（59 项，全链路覆盖）：
+跑测试（103 项，全链路覆盖）：
 
 ```powershell
 cd backend
@@ -197,7 +197,7 @@ aiops-agent-platform/
 │   │   ├── services/         audit/alert_dedup/notifier
 │   │   ├── models/           orm + schemas
 │   │   └── api/              webhook/chat/approvals/incidents/metrics
-│   ├── tests/                59 项测试
+│   ├── tests/                103 项测试
 │   └── scripts/              seed_knowledge / demo_incident
 ├── frontend/                 Vue 3 控制台（工单/审批/对话排障）
 ├── knowledge/                RAG 种子文档
@@ -255,13 +255,18 @@ aiops-agent-platform/
 ## 测试
 
 ```
-tests/test_policy.py             12 项  工具注册完整性 / 风险等级 / 超时
+tests/test_api.py                20 项  鉴权/去重/审批/工单/指标
+tests/test_audit_fixes.py        15 项  审计与边界修复回归
 tests/test_policy_invariants.py  14 项  11 条安全铁律
-tests/test_rag.py                10 项  切片/错误码/混合检索/拒答/幂等
+tests/test_policy.py             12 项  工具注册完整性 / 风险等级 / 超时
+tests/test_rag.py                12 项  切片/错误码/混合检索/拒答/幂等
+tests/test_lark_and_alerts.py    10 项  飞书签名/卡片审批/告警处理
 tests/test_graph_flow.py          6 项  qa / diagnose / L2 interrupt+resume / 自动回滚
-tests/test_api.py                17 项  鉴权/去重/审批/工单/指标
+tests/test_llm_resilience.py      5 项  LLM 容错/收口/并发审计步号
+tests/test_observability.py       5 项  自监控指标与可观测性
+tests/test_bugfixes.py            4 项  日志隔离区回滚/并发审批原子锁/异步恢复/条件路由
                                   ────
-                                  59 项
+                                 103 项
 ```
 
 全部在 dev 模式（SQLite + 内存 KV）跑通，不需要 Docker、不需要真实 LLM、不需要 Prometheus。
